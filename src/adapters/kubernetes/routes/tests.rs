@@ -193,6 +193,32 @@ fn requires_exact_origin_target_and_consistent_metadata() {
 }
 
 #[test]
+fn matches_a_shared_origin_by_udp_port_and_name_on_every_slice() {
+    let mut objects = fixture();
+    let data = &mut objects.inventory["data"]["reservations.json"];
+    let mut slots: Value = serde_json::from_str(data.as_str().unwrap()).unwrap();
+    slots["slots"][3]["originService"] = json!(ORIGIN);
+    *data = json!(slots.to_string());
+    objects.origin["spec"]["ports"] = json!([
+        {"name":"world-b","port":35770,"protocol":"UDP","targetPort":35770},
+        {"name":"world-a","port":35769,"protocol":"UDP","targetPort":35769}
+    ]);
+    for slice in objects.slices["items"].as_array_mut().unwrap() {
+        slice["ports"] = json!([
+            {"name":"world-a","port":35769,"protocol":"UDP"},
+            {"name":"world-b","port":35770,"protocol":"UDP"}
+        ]);
+    }
+    assert_eq!(inspect(&objects).unwrap().relay_pod_uids.len(), 2);
+    let port = &mut objects.slices["items"][1]["ports"][0];
+    port["name"] = json!("wrong");
+    assert!(inspect(&objects).is_err());
+    objects.slices["items"][1]["ports"][0]["name"] = json!("world-a");
+    objects.origin["spec"]["ports"][0]["name"] = json!("world-a");
+    assert!(inspect(&objects).is_err());
+}
+
+#[test]
 fn handles_items_with_type_metadata_inherited_from_the_typed_list() {
     let mut objects = fixture();
     let item = objects.slices["items"][0].as_object_mut().unwrap();
