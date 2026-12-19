@@ -5,6 +5,17 @@ use crate::domain::{CheckerStatus, GameInstance, registry::Server};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use reqwest::{Certificate, Client, Identity};
 
+#[test]
+fn candidate_requires_a_pod_uid_and_distinguishes_restarts_in_one_pod() {
+    let pod = "22e6ab68-04bb-4db4-b689-af6a0d44b966";
+    assert!(candidate("", "single").is_err());
+    assert!(candidate(pod, "").is_err());
+    assert!(candidate(pod, "../single").is_err());
+    let first = candidate(pod, "single").unwrap();
+    assert!(first.starts_with(pod));
+    assert_ne!(first, candidate(pod, "single").unwrap());
+}
+
 #[derive(Default)]
 struct TestCluster(std::sync::Mutex<Option<State>>);
 

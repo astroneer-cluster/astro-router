@@ -1,20 +1,26 @@
-use std::{fs, time::Duration};
+use std::fs;
 
+mod election;
 mod lifecycle;
 
 use reqwest::{Certificate, Client, StatusCode, redirect};
 use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
 
 use crate::{
     application::{Unavailable, Workload, Workloads},
-    domain::{GameInstance, registry::Server},
+    domain::{GameInstance, election::REQUEST_TIMEOUT, registry::Server},
 };
 
 const SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 const API: &str = "https://kubernetes.default.svc";
 const MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
 
-pub struct Kubernetes(Client);
+#[derive(Clone)]
+pub struct Kubernetes {
+    client: Client,
+    leadership: Option<election::Permit>,
+}
 
 impl Kubernetes {
     pub fn in_cluster() -> Result<Self, &'static str> {
@@ -29,10 +35,14 @@ impl Kubernetes {
             .https_only(true)
             .redirect(redirect::Policy::none())
             .no_proxy()
-            .timeout(Duration::from_secs(3))
+            .timeout(REQUEST_TIMEOUT)
+            .retry(reqwest::retry::never())
             .build()
             .map_err(|_| "invalid Kubernetes client configuration")?;
-        Ok(Self(client))
+        Ok(Self {
+            client,
+            leadership: None,
+        })
     }
 
     async fn get<T: DeserializeOwned>(
@@ -41,7 +51,7 @@ impl Kubernetes {
         token: &str,
     ) -> Result<Option<T>, Unavailable> {
         let mut response = self
-            .0
+            .client
             .get(url)
             .bearer_auth(token)
             .send()
@@ -63,6 +73,39 @@ impl Kubernetes {
             .map(Some)
             .map_err(|_| Unavailable)
     }
+}
+
+impl Kubernetes {
+    async fn put(&self, url: String, body: &Value, token: &str) -> Result<(), Unavailable> {
+        let response = self
+            .client
+            .put(url)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(body).map_err(|_| Unavailable)?)
+            .send()
+            .await
+            .map_err(|_| Unavailable)?;
+        // Conflicts and ambiguous writes are resolved by a fresh read on retry.
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(Unavailable);
+        }
+        Ok(())
+    }
+}
+
+fn version<'a>(object: &'a Value, namespace: &str, name: &str) -> Result<&'a str, Unavailable> {
+    let metadata = &object["metadata"];
+    if metadata["name"] != name
+        || metadata["namespace"] != namespace
+        || !metadata["deletionTimestamp"].is_null()
+    {
+        return Err(Unavailable);
+    }
+    metadata["resourceVersion"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or(Unavailable)
 }
 
 async fn token() -> Result<String, Unavailable> {

@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use super::{API, Kubernetes, Server, Unavailable, set_url, token};
+use super::{API, Kubernetes, Server, Unavailable, set_url, token, version};
 use crate::{
     application::lifecycle::Platform,
     domain::lifecycle::{Action, State},
@@ -8,20 +8,6 @@ use crate::{
 
 fn state_url(id: &str) -> String {
     format!("{API}/api/v1/namespaces/astro-router/configmaps/astro-router-state-{id}")
-}
-
-fn version<'a>(object: &'a Value, namespace: &str, name: &str) -> Result<&'a str, Unavailable> {
-    let metadata = &object["metadata"];
-    if metadata["name"] != name
-        || metadata["namespace"] != namespace
-        || !metadata["deletionTimestamp"].is_null()
-    {
-        return Err(Unavailable);
-    }
-    metadata["resourceVersion"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or(Unavailable)
 }
 
 fn load_state(id: &str, cm: &Value) -> Result<State, Unavailable> {
@@ -58,25 +44,6 @@ fn scale_body(id: &str, set: &Value, action: Action) -> Result<Option<Value>, Un
     })))
 }
 
-impl Kubernetes {
-    async fn put(&self, url: String, body: &Value, token: &str) -> Result<(), Unavailable> {
-        let response = self
-            .0
-            .put(url)
-            .bearer_auth(token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(body).map_err(|_| Unavailable)?)
-            .send()
-            .await
-            .map_err(|_| Unavailable)?;
-        // Conflicts and ambiguous writes are resolved by a fresh read on retry.
-        if response.status() != reqwest::StatusCode::OK {
-            return Err(Unavailable);
-        }
-        Ok(())
-    }
-}
-
 impl Platform for Kubernetes {
     type Version = Value;
 
@@ -92,8 +59,10 @@ impl Platform for Kubernetes {
     async fn save(&self, server: &Server, state: &State, mut cm: Value) -> Result<(), Unavailable> {
         cm["data"]["state.json"] =
             Value::String(serde_json::to_string(state).map_err(|_| Unavailable)?);
-        self.put(state_url(&server.server_id), &cm, &token().await?)
-            .await
+        let token = token().await?;
+        self.authorize_mutation(&server.server_id, &token, None)
+            .await?;
+        self.put(state_url(&server.server_id), &cm, &token).await
     }
 
     async fn scale(&self, server: &Server, action: Action) -> Result<(), Unavailable> {
@@ -101,6 +70,7 @@ impl Platform for Kubernetes {
         let id = &server.server_id;
         let set = self.get(set_url(id), &token).await?.ok_or(Unavailable)?;
         if let Some(body) = scale_body(id, &set, action)? {
+            self.authorize_mutation(id, &token, Some(&set)).await?;
             self.put(format!("{}/scale", set_url(id)), &body, &token)
                 .await?;
         }
