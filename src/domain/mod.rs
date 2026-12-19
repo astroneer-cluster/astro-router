@@ -40,7 +40,7 @@ impl GameInstance {
     }
 }
 
-fn valid_server_id(id: &str) -> bool {
+pub(crate) fn valid_server_id(id: &str) -> bool {
     id.len() <= 40
         && id != "servers"
         && id.starts_with(|c: char| c.is_ascii_lowercase())

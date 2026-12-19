@@ -1,3 +1,4 @@
+pub mod compose;
 pub mod control;
 pub mod kubernetes;
 pub mod relay;
