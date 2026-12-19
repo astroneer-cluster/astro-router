@@ -94,12 +94,18 @@ fn checks_legacy_bindings_in_both_directions() {
     let mut inventory: Value = serde_json::from_str(V1).unwrap();
     inventory["slots"].as_array_mut().unwrap().remove(0);
     assert!(parse(&inventory.to_string()).is_err());
+    let mut registry: Value = serde_json::from_str(REGISTRY).unwrap();
+    registry["servers"][0]["game_service_port"] = json!(8778);
+    let registry = Registry::parse(&registry.to_string()).unwrap();
+    for fixture in [V1, V2] {
+        let changed = changed(fixture, 0, json!({"gameServicePort":8778}));
+        assert!(Inventory::parse(changed.as_bytes(), &registry).is_err());
+    }
 }
 
 #[test]
 fn validates_v2_ingress_and_template_bindings() {
     for changes in [
-        json!({"originService":"slot-03-relay"}),
         json!({"originService":"foo.bar"}),
         json!({"originService":"-foo"}),
         json!({"originService":"x-"}),
@@ -125,6 +131,7 @@ fn validates_v2_ingress_and_template_bindings() {
             "{changes}"
         );
     }
+    assert!(parse(&changed(V2, 1, json!({"originService":"factory-relay"}))).is_err());
     assert!(
         parse(&changed(
             V2,
@@ -145,18 +152,14 @@ fn validates_v2_ingress_and_template_bindings() {
 
 #[test]
 fn permits_reusing_an_origin_with_a_different_port_and_preserves_the_direct_empty_tunnel_field() {
-    assert!(
-        parse(&changed(
-            V2,
-            3,
-            json!({"originService":"slot-03-relay","originServicePort":8778})
-        ))
-        .is_ok()
-    );
+    assert!(parse(&changed(V2, 3, json!({"originService":"slot-03-relay"}))).is_ok());
     let mut inventory: Value = serde_json::from_str(V2).unwrap();
     let slot = &mut inventory["slots"][2];
     slot.as_object_mut().unwrap().remove("tunnelId");
     slot["ingress"] = json!("direct");
+    slot["listenerPort"] = json!(18779);
+    slot["originServicePort"] = json!(8777);
+    slot["gameServicePort"] = json!(8778);
     for key in ["port", "gamePodPort", "advertisedPort"] {
         slot[key] = json!(8777);
     }
@@ -168,4 +171,42 @@ fn permits_reusing_an_origin_with_a_different_port_and_preserves_the_direct_empt
             "sha256:578aaf065894a4947422cf9c6f893385de51fb421932368eedbea8088cca3df6",
         )
         .unwrap();
+}
+
+#[test]
+fn rejects_translated_playit_ports_for_owned_and_unassigned_slots() {
+    for key in [
+        "port",
+        "listenerPort",
+        "originServicePort",
+        "gameServicePort",
+        "gamePodPort",
+        "advertisedPort",
+    ] {
+        for index in [2, 3] {
+            assert!(
+                parse(&changed(V2, index, json!({(key): 8777}))).is_err(),
+                "{index} {key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn binds_legacy_playit_only_to_the_same_static_game_service_port() {
+    let json = changed(V2, 3, json!({"owner":{"kind":"legacy","serverId":"pilot"}}));
+    let mut registry: Value = serde_json::from_str(REGISTRY).unwrap();
+    registry["servers"].as_array_mut().unwrap().push(json!({
+        "server_id":"pilot", "policy":"on_demand", "endpoint":"192.0.2.3:35770",
+        "listener_port":35770, "game_service_port":35770
+    }));
+    let validate = |registry: &Value| {
+        Inventory::parse(
+            json.as_bytes(),
+            &Registry::parse(&registry.to_string()).unwrap(),
+        )
+    };
+    assert!(validate(&registry).is_ok());
+    registry["servers"][2]["game_service_port"] = json!(8777);
+    assert!(validate(&registry).is_err());
 }

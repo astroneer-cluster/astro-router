@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 const UID: &str = "84c0d959-a65d-40cd-bbc1-947991ebc532";
 const V1: &str = "sha256:4f869d4f472e11047c633097472045c06dc51379a006ed8e6d6c83abffbf7171";
-const V2: &str = "sha256:fab33c749ce1cb8ec352164d3ff82f4eb21d4685c6a0cbf3a931b608f66f2c2e";
+const V2: &str = "sha256:58996174fa49988129b2eea84abb7183d2a5d6d31a5da8612d04ed2473145c8a";
 
 fn check(file: &str, id: &str, uid: &str, revision: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_astro-router"))
@@ -18,9 +18,9 @@ fn check(file: &str, id: &str, uid: &str, revision: &str) -> Output {
 
 #[test]
 fn validates_the_shared_revisions_and_derives_only_the_candidate_target() {
-    for (file, revision, port) in [
-        ("reservations.json", V1, 8777),
-        ("reservations-v2.json", V2, 35769),
+    for (file, revision, port, listener, service) in [
+        ("reservations.json", V1, 8777, 18779, 8778),
+        ("reservations-v2.json", V2, 35769, 35769, 35769),
     ] {
         let output = check(file, "contract-test", UID, revision);
         assert!(output.status.success(), "{output:?}");
@@ -29,9 +29,9 @@ fn validates_the_shared_revisions_and_derives_only_the_candidate_target() {
             json!({
                 "slot_id": "slot-03",
                 "endpoint": format!("192.0.2.3:{port}"),
-                "listener_port": 18779,
+                "listener_port": listener,
                 "game_service": "contract-test-game.astro-servers.svc",
-                "game_service_port": 8778,
+                "game_service_port": service,
                 "game_pod_port": port
             })
         );

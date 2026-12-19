@@ -19,7 +19,7 @@ Load the immutable registry from the JSON file named by `ROUTER_REGISTRY_FILE` a
 ```json
 {
   "servers": [
-    {"server_id":"factory","policy":"on_demand","endpoint":"192.0.2.1:8777","listener_port":18777},
+    {"server_id":"factory","policy":"on_demand","endpoint":"192.0.2.1:35769","listener_port":35769,"game_service_port":35769},
     {"server_id":"second","policy":"always_on","endpoint":"192.0.2.2:8777","listener_port":18778}
   ]
 }
@@ -122,7 +122,11 @@ The routing table uses the external `IP:port` or the unique relay listener port 
 
 Run `astro-router relay` with `ROUTER_REGISTRY_FILE`. In the default `listener` mode, bind each registered `listener_port` on the IPv4 wildcard address. The ingress load balancer maps each public endpoint to its dedicated listener port. Set `ROUTER_RELAY_BIND_MODE=endpoint` to bind the registered IPv4 `endpoint` directly when the relay host owns each address. Replies use the same listener socket that received the datagram. Open all configured listeners before forwarding any traffic. Reject empty registries or registries with more than 128 listeners.
 
-Resolve each backend exclusively from `{server_id}-game.astro-servers.svc:8777`. Use a connected backend socket per client IP and port on each listener so responses reach only the originating client. Limit each relay to 1024 live flows, 128 per listener, and 32 per source IP on each listener. Expire a flow after 60 seconds without client traffic and cap its outstanding client queue at four datagrams. Bound each new backend DNS lookup to one second. Drop traffic when a flow is unavailable or full. The relay uses no Kubernetes credentials and forwards startup traffic as soon as the assigned Service has a working Pod endpoint. It does not consult world readiness or synthesize a response.
+Resolve each backend exclusively from `{server_id}-game.astro-servers.svc` and its registered `game_service_port`. This optional integer defaults to 8777 when omitted. Reject zero, null, invalid and out-of-range ports. Existing direct registries continue to map listeners such as 18777 and 18778 to UDP 8777 on distinct Services.
+
+For the [Playit pilot](https://github.com/astroneer-cluster/astro-router/issues/18), the installer sets the same UDP port on the public endpoint, origin Service, relay listener, game Service, Pod and advertised address. Verify a nondefault port through the relay and the legacy default on a second world. Keep the two listeners unique.
+
+Use a connected backend socket per client IP and port on each listener so responses reach only the originating client. Limit each relay to 1024 live flows, 128 per listener, and 32 per source IP on each listener. Expire a flow after 60 seconds without client traffic and cap its outstanding client queue at four datagrams. Bound each new backend DNS lookup to one second. Drop traffic when a flow is unavailable or full. The relay uses no Kubernetes credentials and forwards startup traffic as soon as the assigned Service has a working Pod endpoint. It does not consult world readiness or synthesize a response.
 
 Keep static Service identities stable while forwarding. When changing a static reservation or replacing its Service, drain the old relay assignment before moving its address or listener to another server. Verify two isolated backend round trips with the same client under both address layouts before deployment. Verify the launcher, PlayFab registration and Steam client joins separately.
 
@@ -134,15 +138,16 @@ Before migrating an inventory or enabling a new ingress profile, run the followi
 ROUTER_REGISTRY_FILE=tests/fixtures/registry.json \
 ROUTER_RESERVATIONS_FILE=tests/fixtures/reservations-v2.json \
 astro-router check-route contract-test 84c0d959-a65d-40cd-bbc1-947991ebc532 \
-  sha256:fab33c749ce1cb8ec352164d3ff82f4eb21d4685c6a0cbf3a931b608f66f2c2e
+  sha256:58996174fa49988129b2eea84abb7183d2a5d6d31a5da8612d04ed2473145c8a
 ```
 
 This first [router #7](https://github.com/astroneer-cluster/astro-router/issues/7) increment checks the entire inventory offline. It returns exit code 2 for invalid inputs, conflicting legacy bindings, an absent registration or a stale revision. On success it prints the candidate slot, public endpoint, listener, derived game Service destination and Pod port as JSON. It reads no credentials, contacts no workloads and changes no sockets, resources or route status. Live validation and relay acknowledgements remain prerequisites for `installed`.
 
-Use the [shared reservations contract](https://github.com/astroneer-cluster/astroneeer-cluster/issues/25) and the synthetic inventories in `tests/fixtures/`. Require a one-to-one match between static servers and legacy slots on ID, endpoint and listener. Legacy game Services use port 8777. Validate all slots including free ones. Reject unknown versions, unknown fields, nulls, invalid identifiers, zero ports and duplicate slots, owners, UIDs, public tuples or listeners.
+Use the [shared reservations contract](https://github.com/astroneer-cluster/astroneeer-cluster/issues/25), [Playit port rule](https://github.com/astroneer-cluster/astroneeer-cluster/issues/28) and synthetic inventories in `tests/fixtures/`. Require a one-to-one match between static servers and legacy slots on ID, endpoint, listener and game Service port. Legacy direct game Services use port 8777. Validate all slots including free ones. Reject unknown versions, unknown fields, nulls, invalid identifiers, zero ports and duplicate slots, owners, UIDs, public tuples or listeners.
 
 * Version 1 keeps its unique IPv4 addresses, public and Pod UDP 8777 and original revision. Infrastructure maps each slot ID to its approved ingress Service.
-* Version 2 uses `ingress` of `direct` or `playit`, a unique `originService` and `originServicePort` pair in `astro-router`, and an independent `gameServicePort`. Use a lowercase DNS label starting with a letter for the origin Service. Reject unspecified, multicast and broadcast IPv4 addresses. Require `advertisedIpv4` and `advertisedPort` to match the public tuple and `gamePodPort` to equal its port. Direct uses UDP 8777 and omits `tunnelId`. Playit requires a unique canonical non-nil lowercase tunnel UUID. A shared public IPv4 is valid only with distinct ports.
+* Version 2 uses `ingress` of `direct` or `playit` and a unique `originService` and `originServicePort` pair in `astro-router`. Use a lowercase DNS label starting with a letter for the origin Service. Reject unspecified, multicast and broadcast IPv4 addresses. Require `advertisedIpv4` and `advertisedPort` to match the public tuple and `gamePodPort` to equal its port. Direct uses public UDP 8777 and omits `tunnelId`. A shared public IPv4 is valid only with distinct ports.
+* Playit requires a unique canonical non-nil lowercase tunnel UUID. Each Playit slot, including a legacy or unassigned slot, uses exactly the same UDP port for `port`, `originServicePort`, `listenerPort`, `gameServicePort`, `gamePodPort` and `advertisedPort`.
 
 Compute `sha256:` followed by the lowercase SHA-256 hex digest of the UTF-8 fields joined by LF without a trailing LF. Use canonical decimal ports. The version 1 fields are `v1, uid, serverId, id, ipv4, port, listenerPort, gameServicePort, advertisedIpv4`. Version 2 uses `v2, uid, serverId, id, ingress, tunnelId, originService, originServicePort, ipv4, port, listenerPort, gameServicePort, gamePodPort, advertisedIpv4, advertisedPort`. Keep the empty line for the omitted direct tunnel ID.
 

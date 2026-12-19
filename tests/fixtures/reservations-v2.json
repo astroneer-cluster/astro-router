@@ -39,8 +39,8 @@
       "id": "slot-03",
       "ipv4": "192.0.2.3",
       "port": 35769,
-      "listenerPort": 18779,
-      "gameServicePort": 8778,
+      "listenerPort": 35769,
+      "gameServicePort": 35769,
       "advertisedIpv4": "192.0.2.3",
       "owner": {
         "kind": "registration",
@@ -50,7 +50,7 @@
       "ingress": "playit",
       "tunnelId": "3b297abd-cf0a-4321-8123-000000000003",
       "originService": "slot-03-relay",
-      "originServicePort": 8777,
+      "originServicePort": 35769,
       "gamePodPort": 35769,
       "advertisedPort": 35769
     },
@@ -58,13 +58,13 @@
       "id": "slot-04",
       "ipv4": "192.0.2.3",
       "port": 35770,
-      "listenerPort": 18780,
-      "gameServicePort": 8777,
+      "listenerPort": 35770,
+      "gameServicePort": 35770,
       "advertisedIpv4": "192.0.2.3",
       "ingress": "playit",
       "tunnelId": "3b297abd-cf0a-4321-8123-000000000004",
       "originService": "slot-04-relay",
-      "originServicePort": 8777,
+      "originServicePort": 35770,
       "gamePodPort": 35770,
       "advertisedPort": 35770
     }

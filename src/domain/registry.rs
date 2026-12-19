@@ -21,6 +21,12 @@ pub struct Server {
     pub policy: Policy,
     pub(crate) endpoint: SocketAddrV4,
     pub(crate) listener_port: u16,
+    #[serde(default = "default_game_service_port")]
+    pub(crate) game_service_port: u16,
+}
+
+fn default_game_service_port() -> u16 {
+    8777
 }
 
 pub struct Registry(HashMap<String, Server>);
@@ -47,8 +53,9 @@ impl Registry {
                 || ip.is_broadcast()
                 || server.endpoint.port() == 0
                 || server.listener_port == 0
+                || server.game_service_port == 0
             {
-                return Err("invalid endpoint or listener port");
+                return Err("invalid endpoint, listener or game Service port");
             }
             if !endpoints.insert(server.endpoint) || !listeners.insert(server.listener_port) {
                 return Err("duplicate endpoint or listener port");
@@ -73,6 +80,31 @@ impl Registry {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_accepts_explicit_nonzero_integer_game_service_ports() {
+        let registry = |port| {
+            json!({"servers":[{
+                "server_id":"factory", "policy":"on_demand",
+                "endpoint":"192.0.2.1:35769", "listener_port":35769,
+                "game_service_port":port
+            }]})
+            .to_string()
+        };
+        for port in [1, 35769, 65535] {
+            assert!(Registry::parse(&registry(json!(port))).is_ok());
+        }
+        for invalid in [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!(65536),
+            json!("8777"),
+            json!(1.5),
+        ] {
+            assert!(Registry::parse(&registry(invalid)).is_err());
+        }
+    }
 
     #[test]
     fn validates_registered_ids_endpoints_and_listener_assignments() {

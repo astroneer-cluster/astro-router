@@ -14,17 +14,25 @@ use tokio::{
 };
 
 use super::credential;
-use crate::domain::registry::Registry;
+use crate::domain::registry::{Registry, Server};
 
 const MAX_LISTENERS: usize = 128;
 const MAX_DATAGRAM: usize = 65_507;
-const GAME_PORT: u16 = 8777;
 const QUEUE_SIZE: usize = 4;
 
 #[derive(Clone)]
 struct Target {
     host: String,
     port: u16,
+}
+
+impl Target {
+    fn registered(server: &Server) -> Self {
+        Self {
+            host: format!("{}-game.astro-servers.svc", server.server_id),
+            port: server.game_service_port,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -71,11 +79,7 @@ pub async fn run() -> Result<(), String> {
         let listener = UdpSocket::bind(address)
             .await
             .map_err(|error| format!("cannot bind relay listener {address} ({error})"))?;
-        let target = Target {
-            host: format!("{}-game.astro-servers.svc", server.server_id),
-            port: GAME_PORT,
-        };
-        sockets.push((listener, target));
+        sockets.push((listener, Target::registered(server)));
     }
     let limits = FlowLimits::default();
     let mut listeners = JoinSet::new();

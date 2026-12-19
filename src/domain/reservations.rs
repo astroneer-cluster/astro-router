@@ -148,7 +148,9 @@ impl Inventory {
                     let server = registry.get(server_id).ok_or("unknown legacy server")?;
                     if slot.endpoint() != server.endpoint
                         || slot.listener_port != server.listener_port
-                        || slot.game_service_port != 8777
+                        || slot.game_service_port != server.game_service_port
+                        || (slot.ingress.as_deref() != Some("playit")
+                            && slot.game_service_port != 8777)
                     {
                         return Err("legacy route mismatch");
                     }
@@ -238,7 +240,11 @@ impl Slot {
         match (self.ingress.as_deref(), self.tunnel_id.as_deref()) {
             (Some("direct"), None) => self.port == 8777,
             (Some("playit"), Some(id)) => {
-                Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == id)
+                self.origin_service_port == Some(self.port)
+                    && self.listener_port == self.port
+                    && self.game_service_port == self.port
+                    && Uuid::parse_str(id)
+                        .is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == id)
             }
             _ => false,
         }
