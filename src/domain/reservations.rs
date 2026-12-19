@@ -94,11 +94,13 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 #[derive(Serialize)]
 pub struct Candidate<'a> {
     slot_id: &'a str,
-    endpoint: SocketAddrV4,
-    listener_port: u16,
+    pub(crate) endpoint: SocketAddrV4,
+    pub(crate) listener_port: u16,
     game_service: String,
-    game_service_port: u16,
-    game_pod_port: u16,
+    pub(crate) game_service_port: u16,
+    pub(crate) game_pod_port: u16,
+    #[serde(skip)]
+    pub(crate) origin: Option<(&'a str, u16)>,
 }
 
 impl Inventory {
@@ -202,10 +204,20 @@ impl Inventory {
                 game_service: format!("{server_id}-game.astro-servers.svc"),
                 game_service_port: slot.game_service_port,
                 game_pod_port: slot.game_pod_port.unwrap_or(8777),
+                origin: slot.origin_service.as_deref().zip(slot.origin_service_port),
             });
         }
         Err("missing reservation owner")
     }
+}
+
+pub(crate) fn valid_origin_name(origin: &str) -> bool {
+    origin.len() <= 63
+        && origin.starts_with(|c: char| c.is_ascii_lowercase())
+        && !origin.ends_with('-')
+        && origin
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 impl Slot {
@@ -228,12 +240,7 @@ impl Slot {
             || self.advertised_port != Some(self.port)
             || self.game_pod_port != Some(self.port)
             || self.origin_service_port.is_none_or(|p| p == 0)
-            || origin.len() > 63
-            || !origin.starts_with(|c: char| c.is_ascii_lowercase())
-            || origin.ends_with('-')
-            || !origin
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || !valid_origin_name(origin)
         {
             return false;
         }

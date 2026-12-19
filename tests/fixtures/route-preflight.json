@@ -1,0 +1,300 @@
+{
+  "registration": {
+    "apiVersion": "games.astroneer-cluster.github.io/v1alpha1",
+    "kind": "AstroneerServer",
+    "metadata": {
+      "name": "contract-test",
+      "namespace": "astro-servers",
+      "uid": "84c0d959-a65d-40cd-bbc1-947991ebc532",
+      "resourceVersion": "101"
+    },
+    "spec": {
+      "serverId": "contract-test",
+      "creator": "test-operator",
+      "idempotencyKeyDigest": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+      "templateRevision": "fixture-v1",
+      "operationId": "api-f518c362-86c9-441c-9c7b-46fc681a7fd5",
+      "acceptedAt": "2026-12-19T12:00:00Z"
+    },
+    "status": {
+      "state": "running",
+      "stage": "install_route",
+      "deadline": "2026-12-19T12:15:00Z",
+      "endpoint": {
+        "ipv4": "192.0.2.3",
+        "port": 35769
+      },
+      "routeRevision": "sha256:58996174fa49988129b2eea84abb7183d2a5d6d31a5da8612d04ed2473145c8a",
+      "resourcesPrepared": true,
+      "externalJoin": "unverified"
+    }
+  },
+  "inventory": {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {
+      "name": "astro-route-reservations",
+      "namespace": "astro-servers",
+      "uid": "54ee72d1-3640-4a48-9082-000000000002",
+      "resourceVersion": "102"
+    },
+    "data": {
+      "reservations.json": "{\n  \"version\": 2,\n  \"slots\": [\n    {\n      \"id\": \"slot-01\",\n      \"ipv4\": \"192.0.2.1\",\n      \"port\": 8777,\n      \"listenerPort\": 18777,\n      \"gameServicePort\": 8777,\n      \"advertisedIpv4\": \"192.0.2.1\",\n      \"owner\": {\n        \"kind\": \"legacy\",\n        \"serverId\": \"factory\"\n      },\n      \"ingress\": \"direct\",\n      \"originService\": \"factory-relay\",\n      \"originServicePort\": 8777,\n      \"gamePodPort\": 8777,\n      \"advertisedPort\": 8777\n    },\n    {\n      \"id\": \"slot-02\",\n      \"ipv4\": \"192.0.2.2\",\n      \"port\": 8777,\n      \"listenerPort\": 18778,\n      \"gameServicePort\": 8777,\n      \"advertisedIpv4\": \"192.0.2.2\",\n      \"owner\": {\n        \"kind\": \"legacy\",\n        \"serverId\": \"second\"\n      },\n      \"ingress\": \"direct\",\n      \"originService\": \"second-relay\",\n      \"originServicePort\": 8777,\n      \"gamePodPort\": 8777,\n      \"advertisedPort\": 8777\n    },\n    {\n      \"id\": \"slot-03\",\n      \"ipv4\": \"192.0.2.3\",\n      \"port\": 35769,\n      \"listenerPort\": 35769,\n      \"gameServicePort\": 35769,\n      \"advertisedIpv4\": \"192.0.2.3\",\n      \"owner\": {\n        \"kind\": \"registration\",\n        \"serverId\": \"contract-test\",\n        \"uid\": \"84c0d959-a65d-40cd-bbc1-947991ebc532\"\n      },\n      \"ingress\": \"playit\",\n      \"tunnelId\": \"3b297abd-cf0a-4321-8123-000000000003\",\n      \"originService\": \"slot-03-relay\",\n      \"originServicePort\": 35769,\n      \"gamePodPort\": 35769,\n      \"advertisedPort\": 35769\n    },\n    {\n      \"id\": \"slot-04\",\n      \"ipv4\": \"192.0.2.3\",\n      \"port\": 35770,\n      \"listenerPort\": 35770,\n      \"gameServicePort\": 35770,\n      \"advertisedIpv4\": \"192.0.2.3\",\n      \"ingress\": \"playit\",\n      \"tunnelId\": \"3b297abd-cf0a-4321-8123-000000000004\",\n      \"originService\": \"slot-04-relay\",\n      \"originServicePort\": 35770,\n      \"gamePodPort\": 35770,\n      \"advertisedPort\": 35770\n    }\n  ]\n}\n"
+    }
+  },
+  "workload": {
+    "apiVersion": "apps/v1",
+    "kind": "StatefulSet",
+    "metadata": {
+      "name": "contract-test",
+      "namespace": "astro-servers",
+      "uid": "54ee72d1-3640-4a48-9082-000000000003",
+      "resourceVersion": "103",
+      "labels": {
+        "app.kubernetes.io/name": "astroneer-game",
+        "app.kubernetes.io/instance": "contract-test",
+        "games.astroneer-cluster.github.io/registration-uid": "84c0d959-a65d-40cd-bbc1-947991ebc532"
+      }
+    },
+    "spec": {
+      "serviceName": "contract-test-pods",
+      "replicas": 0,
+      "selector": {
+        "matchLabels": {
+          "app.kubernetes.io/name": "astroneer-game",
+          "app.kubernetes.io/instance": "contract-test",
+          "games.astroneer-cluster.github.io/registration-uid": "84c0d959-a65d-40cd-bbc1-947991ebc532"
+        }
+      },
+      "template": {
+        "metadata": {
+          "labels": {
+            "app.kubernetes.io/name": "astroneer-game",
+            "app.kubernetes.io/instance": "contract-test",
+            "games.astroneer-cluster.github.io/registration-uid": "84c0d959-a65d-40cd-bbc1-947991ebc532"
+          }
+        },
+        "spec": {
+          "serviceAccountName": "astro-game",
+          "automountServiceAccountToken": false,
+          "containers": [
+            {
+              "name": "game",
+              "image": "example.invalid/game:fixture",
+              "ports": [
+                {
+                  "name": "game",
+                  "protocol": "UDP",
+                  "containerPort": 35769
+                }
+              ]
+            },
+            {
+              "name": "checker",
+              "image": "example.invalid/checker:fixture",
+              "env": [
+                {
+                  "name": "CHECKER_SERVER_ID",
+                  "value": "contract-test"
+                }
+              ],
+              "ports": [
+                {
+                  "name": "health",
+                  "protocol": "TCP",
+                  "containerPort": 8443
+                },
+                {
+                  "name": "management",
+                  "protocol": "TCP",
+                  "containerPort": 8444
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "persistentVolumeClaimRetentionPolicy": {
+        "whenDeleted": "Retain",
+        "whenScaled": "Retain"
+      },
+      "volumeClaimTemplates": [
+        {
+          "metadata": {
+            "name": "saved",
+            "labels": {
+              "app.kubernetes.io/name": "astroneer-game",
+              "app.kubernetes.io/instance": "contract-test",
+              "games.astroneer-cluster.github.io/registration-uid": "84c0d959-a65d-40cd-bbc1-947991ebc532"
+            }
+          },
+          "spec": {
+            "accessModes": [
+              "ReadWriteOnce"
+            ],
+            "storageClassName": "local-path",
+            "resources": {
+              "requests": {
+                "storage": "5Gi"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "game": {
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {
+      "name": "contract-test-game",
+      "namespace": "astro-servers",
+      "uid": "54ee72d1-3640-4a48-9082-000000000004",
+      "resourceVersion": "104",
+      "labels": {
+        "app.kubernetes.io/name": "astroneer-game",
+        "app.kubernetes.io/instance": "contract-test",
+        "games.astroneer-cluster.github.io/registration-uid": "84c0d959-a65d-40cd-bbc1-947991ebc532"
+      }
+    },
+    "spec": {
+      "type": "ClusterIP",
+      "clusterIP": "10.43.0.74",
+      "selector": {
+        "app.kubernetes.io/name": "astroneer-game",
+        "app.kubernetes.io/instance": "contract-test",
+        "games.astroneer-cluster.github.io/registration-uid": "84c0d959-a65d-40cd-bbc1-947991ebc532"
+      },
+      "ports": [
+        {
+          "name": "game",
+          "port": 35769,
+          "protocol": "UDP",
+          "targetPort": "game"
+        }
+      ],
+      "publishNotReadyAddresses": true
+    }
+  },
+  "checker": {
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {
+      "name": "contract-test-checker",
+      "namespace": "astro-servers",
+      "uid": "54ee72d1-3640-4a48-9082-000000000005",
+      "resourceVersion": "105",
+      "labels": {
+        "app.kubernetes.io/name": "astroneer-game",
+        "app.kubernetes.io/instance": "contract-test",
+        "games.astroneer-cluster.github.io/registration-uid": "84c0d959-a65d-40cd-bbc1-947991ebc532"
+      }
+    },
+    "spec": {
+      "type": "ClusterIP",
+      "clusterIP": "10.43.0.75",
+      "selector": {
+        "app.kubernetes.io/name": "astroneer-game",
+        "app.kubernetes.io/instance": "contract-test",
+        "games.astroneer-cluster.github.io/registration-uid": "84c0d959-a65d-40cd-bbc1-947991ebc532"
+      },
+      "ports": [
+        {
+          "name": "health",
+          "protocol": "TCP",
+          "port": 8443,
+          "targetPort": "health"
+        },
+        {
+          "name": "management",
+          "protocol": "TCP",
+          "port": 8444,
+          "targetPort": "management"
+        }
+      ]
+    }
+  },
+  "origin": {
+    "apiVersion": "v1",
+    "kind": "Service",
+    "metadata": {
+      "name": "slot-03-relay",
+      "namespace": "astro-router",
+      "uid": "54ee72d1-3640-4a48-9082-000000000006",
+      "resourceVersion": "106"
+    },
+    "spec": {
+      "type": "ClusterIP",
+      "clusterIP": "10.43.0.76",
+      "selector": {
+        "app.kubernetes.io/name": "astro-router-relay"
+      },
+      "ports": [
+        {
+          "name": "game",
+          "port": 35769,
+          "protocol": "UDP",
+          "targetPort": 35769
+        }
+      ]
+    }
+  },
+  "slices": {
+    "apiVersion": "discovery.k8s.io/v1",
+    "kind": "EndpointSliceList",
+    "metadata": {
+      "resourceVersion": "109"
+    },
+    "items": [
+      {
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+          "name": "slot-03-relay-kfrdj",
+          "namespace": "astro-router",
+          "uid": "54ee72d1-3640-4a48-9082-000000000007",
+          "resourceVersion": "107",
+          "labels": {
+            "kubernetes.io/service-name": "slot-03-relay",
+            "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io"
+          },
+          "ownerReferences": [
+            {
+              "apiVersion": "v1",
+              "kind": "Service",
+              "name": "slot-03-relay",
+              "uid": "54ee72d1-3640-4a48-9082-000000000006",
+              "controller": true
+            }
+          ]
+        },
+        "addressType": "IPv4",
+        "ports": [
+          {
+            "name": "game",
+            "protocol": "UDP",
+            "port": 35769
+          }
+        ],
+        "endpoints": [
+          {
+            "addresses": [
+              "10.42.0.99"
+            ],
+            "conditions": {
+              "ready": true,
+              "serving": true,
+              "terminating": false
+            },
+            "targetRef": {
+              "kind": "Pod",
+              "namespace": "astro-router",
+              "name": "astro-router-relay-7bc6764666-qdxkr",
+              "uid": "54ee72d1-3640-4a48-9082-000000000008"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

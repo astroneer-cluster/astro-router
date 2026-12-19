@@ -6,6 +6,26 @@ const UID: &str = "84c0d959-a65d-40cd-bbc1-947991ebc532";
 const V1: &str = "sha256:4f869d4f472e11047c633097472045c06dc51379a006ed8e6d6c83abffbf7171";
 const V2: &str = "sha256:58996174fa49988129b2eea84abb7183d2a5d6d31a5da8612d04ed2473145c8a";
 
+#[test]
+fn resource_check_rejects_untrusted_paths_and_invalid_ports_before_cluster_access() {
+    for (id, origin, port) in [
+        ("../other", "pilot-relay", "35769"),
+        ("pilot", "pilot-relay?watch=true", "35769"),
+        ("pilot", "other.ns", "35769"),
+        ("pilot", "pilot-relay", "0"),
+        ("pilot", "pilot-relay", "65536"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_astro-router"))
+            .env_clear()
+            .args(["check-route-resources", id, origin, port])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid route inputs"));
+    }
+}
+
 fn check(file: &str, id: &str, uid: &str, revision: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_astro-router"))
         .env_clear()
