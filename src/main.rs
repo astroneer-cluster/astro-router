@@ -10,6 +10,7 @@ use domain::GameInstance;
 
 const USAGE: &str = "Usage: astro-router [--help]
        astro-router control
+       astro-router relay
        astro-router check-readiness <server-id> <pod-uid> <game-started-at>";
 
 #[tokio::main(flavor = "current_thread")]
@@ -19,6 +20,10 @@ async fn main() -> ExitCode {
         [] => help(),
         [flag] if flag == "--help" => help(),
         [command] if command == "control" => match adapters::control::run().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => config_error(&error),
+        },
+        [command] if command == "relay" => match adapters::relay::run().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => config_error(&error),
         },

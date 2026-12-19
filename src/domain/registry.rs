@@ -19,8 +19,8 @@ pub enum Policy {
 pub struct Server {
     pub server_id: String,
     pub policy: Policy,
-    endpoint: SocketAddrV4,
-    listener_port: u16,
+    pub(crate) endpoint: SocketAddrV4,
+    pub(crate) listener_port: u16,
 }
 
 pub struct Registry(HashMap<String, Server>);
@@ -64,7 +64,7 @@ impl Registry {
         self.0.get(id)
     }
 
-    pub fn servers(&self) -> impl Iterator<Item = &Server> {
+    pub fn servers(&self) -> impl ExactSizeIterator<Item = &Server> {
         self.0.values()
     }
 }

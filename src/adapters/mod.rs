@@ -1,5 +1,6 @@
 pub mod control;
 pub mod kubernetes;
+pub mod relay;
 
 use std::{env, fs, time::Duration};
 

@@ -87,6 +87,14 @@ The first increment exposes this check through `astro-router check-readiness <se
 
 The routing table uses the external `IP:port` or the unique relay listener port that the load balancer maps it to. Two DNS names pointing to the same IP and `8777/UDP` are indistinguishable to the router. With different destination IPs, both servers can use public `8777/UDP` and map it to different internal Service ports. Forward client datagrams unchanged and apply per-server and per-client flow tracking and idle limits.
 
+### Static relay
+
+Run `astro-router relay` with `ROUTER_REGISTRY_FILE`. In the default `listener` mode, bind each registered `listener_port` on the IPv4 wildcard address. The ingress load balancer maps each public endpoint to its dedicated listener port. Set `ROUTER_RELAY_BIND_MODE=endpoint` to bind the registered IPv4 `endpoint` directly when the relay host owns each address. Replies use the same listener socket that received the datagram. Open all configured listeners before forwarding any traffic. Reject empty registries or registries with more than 128 listeners.
+
+Resolve each backend exclusively from `{server_id}-game.astro-servers.svc:8777`. Use a connected backend socket per client IP and port on each listener so responses reach only the originating client. Limit each relay to 1024 live flows, 128 per listener, and 32 per source IP on each listener. Expire a flow after 60 seconds without client traffic and cap its outstanding client queue at four datagrams. Bound each new backend DNS lookup to one second. Drop traffic when a flow is unavailable or full. The relay uses no Kubernetes credentials and forwards startup traffic as soon as the assigned Service has a working Pod endpoint. It does not consult world readiness or synthesize a response.
+
+Keep static Service identities stable while forwarding. When changing a static reservation or replacing its Service, drain the old relay assignment before moving its address or listener to another server. Verify two isolated backend round trips with the same client under both address layouts before deployment. Verify the launcher, PlayFab registration and Steam client joins separately.
+
 ## Dynamically provisioned servers
 
 `astro-api` creates the game resources in `astro-servers` and initially sets the StatefulSet to zero replicas. The controller has read access to the namespaced `AstroneerServer` registry, the `astro-route-reservations` ConfigMap, and the workload, PVC, and Service metadata it validates. It retains ownership of the `statefulsets/scale` writes. See the [dynamic server provisioning contract](../../astroneeer-cluster/docs/SPEC.md#dynamic-server-provisioning).

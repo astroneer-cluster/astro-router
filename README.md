@@ -42,14 +42,16 @@ Use one controller replica with the `Recreate` deployment strategy. Precreate a 
 
 The authenticated API can submit an empty `POST /servers/factory/start` or `POST /servers/factory/stop`, then poll `GET /operations/{id}`. Use the [delegated headers and idempotency contract](docs/SPEC.md#lifecycle-operations). The controller rechecks the current Pod and the game checker before confirming startup. It scales down gracefully and waits for the game Pod to disappear before confirming a stop.
 
-## Runtime modes
+## Relay static UDP endpoints
 
-| Mode | Role |
-| --- | --- |
-| `control` | Accepts start and stop requests from `astro-api` and scales the registered server's StatefulSet between `0` and `1`. It uses a fresh `astro-checker` result to determine readiness and preserves the operator's stop intent and the existing world's PVC. |
-| `relay` (planned) | Forwards datagrams to the game Service registered for the destination IP and UDP port. Different destination IPs can use the same public `8777/UDP` port. |
+Run the relay in a separate Pod with the registered servers file and no service account token. Map each public endpoint to its registry listener port. The relay forwards to `{server_id}-game.astro-servers.svc:8777` and replies through the same listener.
 
-Kubernetes scaling permissions are granted to `control`. The `relay` mode is designed to manage listener ports assigned by the load balancer and per-client flows, and to reject duplicate registrations for the same listener endpoint.
+```sh
+export ROUTER_REGISTRY_FILE=/etc/astro-router/servers.json
+astro-router relay
+```
+
+For directly assigned addresses, set `ROUTER_RELAY_BIND_MODE=endpoint`. See the [relay contract](docs/SPEC.md#static-relay) for supported mappings, flow limits and Service replacement.
 
 ## Local build and verification
 
