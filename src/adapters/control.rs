@@ -32,6 +32,29 @@ mod operations;
 const MAX_CONNECTIONS: usize = 64;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 
+fn enabled(name: &str) -> Result<bool, String> {
+    match env::var(name).as_deref() {
+        Ok("true") => Ok(true),
+        Ok("false") | Err(env::VarError::NotPresent) => Ok(false),
+        _ => Err(format!("{name} must be true or false")),
+    }
+}
+
+fn candidate(pod: &str, node: &str) -> Result<String, &'static str> {
+    if uuid::Uuid::parse_str(pod).is_err() {
+        return Err("ROUTER_POD_UID must be the controller Pod UID");
+    }
+    if node.is_empty()
+        || node.len() > 63
+        || !node
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_'))
+    {
+        return Err("invalid ROUTER_SINGLE_NODE_HOSTNAME");
+    }
+    Ok(format!("{pod}-{}", uuid::Uuid::new_v4()))
+}
+
 pub async fn run() -> Result<(), String> {
     let address: SocketAddr = env::var("ROUTER_CONTROL_LISTEN")
         .map_err(|_| "ROUTER_CONTROL_LISTEN is required")?
@@ -45,23 +68,40 @@ pub async fn run() -> Result<(), String> {
         &credential("ROUTER_CONTROL_TLS_KEY_FILE")?,
         &credential("ROUTER_CONTROL_CLIENT_CA_FILE")?,
     )?;
-    let enabled = match env::var("ROUTER_LIFECYCLE_ENABLED").as_deref() {
-        Ok("true") => true,
-        Ok("false") | Err(env::VarError::NotPresent) => false,
-        _ => return Err("ROUTER_LIFECYCLE_ENABLED must be true or false".into()),
+    let lifecycle = enabled("ROUTER_LIFECYCLE_ENABLED")?;
+    let checker = CheckerClient::from_env()?;
+    let mut kube = Kubernetes::in_cluster()?;
+    let leadership = if enabled("ROUTER_LEADER_ELECTION")? {
+        if !lifecycle {
+            return Err("leader election requires lifecycle control".into());
+        }
+        let pod = env::var("ROUTER_POD_UID").map_err(|_| "ROUTER_POD_UID is required")?;
+        let node = env::var("ROUTER_SINGLE_NODE_HOSTNAME")
+            .map_err(|_| "ROUTER_SINGLE_NODE_HOSTNAME is required")?;
+        let identity = candidate(&pod, &node)?;
+        Some(
+            kube.campaign(&identity, node)
+                .await
+                .map_err(|_| "cannot acquire controller Lease")?,
+        )
+    } else {
+        None
     };
-    let control = Control::new(
-        registry,
-        Kubernetes::in_cluster()?,
-        CheckerClient::from_env()?,
-        enabled,
-    );
+    let control = Control::new(registry, kube, checker, lifecycle);
     let listener = TcpListener::bind(address)
         .await
         .map_err(|e| format!("cannot bind control listener ({e})"))?;
-    serve(listener, tls, control)
-        .await
-        .map_err(|e| format!("control listener failed ({e})"))
+    let serving = serve(listener, tls, control);
+    let result = if let Some(leader) = leadership {
+        tokio::select! {
+            biased;
+            lost = leader.monitor() => return lost,
+            result = serving => result,
+        }
+    } else {
+        serving.await
+    };
+    result.map_err(|e| format!("control listener failed ({e})"))
 }
 
 fn acceptor(cert: &[u8], key: &[u8], ca: &[u8]) -> Result<TlsAcceptor, &'static str> {

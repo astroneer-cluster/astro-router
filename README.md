@@ -42,6 +42,8 @@ Use one controller replica with the `Recreate` deployment strategy. Precreate a 
 
 The authenticated API can submit an empty `POST /servers/factory/start` or `POST /servers/factory/stop`, then poll `GET /operations/{id}`. Use the [delegated headers and idempotency contract](docs/SPEC.md#lifecycle-operations). The controller rechecks the current Pod and the game checker before confirming startup. It scales down gracefully and waits for the game Pod to disappear before confirming a stop.
 
+To test [controller failover](docs/SPEC.md#isolated-controller-failover), use two cooperating election participants in an isolated single-node K3s fixture. Keep leader election disabled in the normal deployment. A Lease cannot fence a remote storage writer.
+
 ## Relay static UDP endpoints
 
 Run the relay in a separate Pod with the registered servers file and no service account token. Map each public endpoint to its registry listener port. The relay forwards to `{server_id}-game.astro-servers.svc:8777` and replies through the same listener.
