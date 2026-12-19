@@ -36,14 +36,20 @@ For `factory`, the CLI requests `https://factory-checker.astro-servers.svc:8443/
 | `1` | `not ready` means the observation failed a readiness check. Transport and response failures write a diagnostic to stderr instead. |
 | `2` | Check command arguments and TLS configuration. |
 
-## Planned lifecycle and relay operations
+## Relay static UDP endpoints
 
-| Mode | Role |
-| --- | --- |
-| `control` | Accepts start and stop requests from `astro-api` and scales the registered server's StatefulSet between `0` and `1`. It uses a fresh `astro-checker` result to determine readiness and preserves the operator's stop intent and the existing world's PVC. |
-| `relay` | Forwards datagrams to the game Service registered for the destination IP and UDP port. Different destination IPs can use the same public `8777/UDP` port. |
+Run the relay in a separate Pod with the registered servers file and no service account token. Map each public endpoint to its registry listener port. The relay forwards to `{server_id}-game.astro-servers.svc:8777` and replies through the same listener.
 
-Kubernetes scaling permissions are granted to `control`. The `relay` mode is designed to manage listener ports assigned by the load balancer and per-client flows, and to reject duplicate registrations for the same listener endpoint.
+```sh
+export ROUTER_REGISTRY_FILE=/etc/astro-router/servers.json
+astro-router relay
+```
+
+For directly assigned addresses, set `ROUTER_RELAY_BIND_MODE=endpoint`. See the [relay contract](docs/SPEC.md#static-relay) for supported mappings, flow limits and Service replacement.
+
+## Planned lifecycle operations
+
+The `control` mode starts and stops a registered server by changing its StatefulSet replicas between `0` and `1`. The lifecycle implementation uses fresh checker results and preserves the operator's stop intent and the world's PVC.
 
 ## Local build and verification
 
