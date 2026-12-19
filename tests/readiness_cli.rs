@@ -14,6 +14,17 @@ fn help_is_available_without_tls_configuration() {
 }
 
 #[test]
+fn control_requires_configuration_at_startup() {
+    let response = router()
+        .arg("control")
+        .env_remove("ROUTER_CONTROL_LISTEN")
+        .output()
+        .unwrap();
+    assert_eq!(response.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&response.stderr).contains("ROUTER_CONTROL_LISTEN"));
+}
+
+#[test]
 fn rejects_bad_arguments_before_loading_credentials() {
     let response = router()
         .args([

@@ -1,8 +1,14 @@
+pub mod control;
+pub mod kubernetes;
+
 use std::{env, fs, time::Duration};
 
 use reqwest::{Certificate, Client, Identity, StatusCode, redirect::Policy};
 
-use crate::domain::{CheckerStatus, GameInstance};
+use crate::{
+    application::Health,
+    domain::{CheckerStatus, GameInstance},
+};
 
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 
@@ -35,8 +41,10 @@ impl CheckerClient {
             .map_err(|_| "invalid checker TLS configuration")?;
         Ok(Self { client })
     }
+}
 
-    pub async fn status(&self, game: &GameInstance<'_>) -> Result<CheckerStatus, &'static str> {
+impl Health for CheckerClient {
+    async fn status(&self, game: &GameInstance) -> Result<CheckerStatus, &'static str> {
         let url = format!(
             "https://{}-checker.astro-servers.svc:8443/status",
             game.server_id()

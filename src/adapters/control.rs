@@ -1,0 +1,141 @@
+use std::{convert::Infallible, env, net::SocketAddr, sync::Arc, time::Duration};
+
+use axum::{
+    Json,
+    http::{Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use hyper::{Request, body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use rustls::{
+    RootCertStore, ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    server::{NoServerSessionStorage, WebPkiClientVerifier},
+};
+use tokio::{net::TcpListener, task::JoinSet, time::timeout};
+use tokio_rustls::TlsAcceptor;
+
+use super::{CheckerClient, credential, kubernetes::Kubernetes};
+use crate::{
+    application::{Health, Workloads, read_status},
+    domain::registry::Registry,
+};
+
+const MAX_CONNECTIONS: usize = 64;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub async fn run() -> Result<(), String> {
+    let address: SocketAddr = env::var("ROUTER_CONTROL_LISTEN")
+        .map_err(|_| "ROUTER_CONTROL_LISTEN is required")?
+        .parse()
+        .map_err(|_| "invalid ROUTER_CONTROL_LISTEN")?;
+    let bytes = credential("ROUTER_REGISTRY_FILE")?;
+    let registry =
+        Registry::parse(std::str::from_utf8(&bytes).map_err(|_| "invalid registry encoding")?)?;
+    let tls = acceptor(
+        &credential("ROUTER_CONTROL_TLS_CERT_FILE")?,
+        &credential("ROUTER_CONTROL_TLS_KEY_FILE")?,
+        &credential("ROUTER_CONTROL_CLIENT_CA_FILE")?,
+    )?;
+    let control = Control {
+        registry,
+        workloads: Kubernetes::in_cluster()?,
+        checker: CheckerClient::from_env()?,
+    };
+    let listener = TcpListener::bind(address)
+        .await
+        .map_err(|e| format!("cannot bind control listener ({e})"))?;
+    serve(listener, tls, control)
+        .await
+        .map_err(|e| format!("control listener failed ({e})"))
+}
+
+fn acceptor(cert: &[u8], key: &[u8], ca: &[u8]) -> Result<TlsAcceptor, &'static str> {
+    let mut roots = RootCertStore::empty();
+    for root in CertificateDer::pem_slice_iter(ca) {
+        roots
+            .add(root.map_err(|_| "invalid control client CA PEM")?)
+            .map_err(|_| "invalid control client CA")?;
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|_| "missing control client CA")?;
+    let certs = CertificateDer::pem_slice_iter(cert)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "invalid control certificate PEM")?;
+    let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| "invalid control private key PEM")?;
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| "invalid control TLS protocol configuration")?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certs, key)
+        .map_err(|_| "invalid control certificate or private key")?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+struct Control<W, C> {
+    registry: Registry,
+    workloads: W,
+    checker: C,
+}
+
+impl<W: Workloads, C: Health> Control<W, C> {
+    async fn handle(&self, req: Request<Incoming>) -> Response {
+        let Some(id) = req.uri().path().strip_prefix("/servers/") else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        let Some(server) = self.registry.get(id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if req.method() != Method::GET {
+            return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response();
+        }
+        match read_status(server, &self.workloads, &self.checker).await {
+            Ok(status) => ([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+}
+
+async fn serve(
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    control: Control<impl Workloads + 'static, impl Health + 'static>,
+) -> std::io::Result<()> {
+    let control = Arc::new(control);
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            next = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                let (socket, _) = match next {
+                    Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted) => continue,
+                    result => result?,
+                };
+                let tls = tls.clone();
+                let control = control.clone();
+                connections.spawn(async move {
+                    let _ = timeout(CONNECTION_TIMEOUT, async {
+                        let Ok(stream) = tls.accept(socket).await else {return};
+                        let service = service_fn(move |request| {
+                            let control = control.clone();
+                            async move { Ok::<_,Infallible>(control.handle(request).await) }
+                        });
+                        let _ = http1::Builder::new()
+                            .keep_alive(false)
+                            .header_read_timeout(None)
+                            .serve_connection(TokioIo::new(stream),service)
+                            .await;
+                    }).await;
+                });
+            }
+            Some(_) = connections.join_next() => {},
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

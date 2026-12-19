@@ -1,6 +1,21 @@
 # astro-router
 
-A Rust project for controlling Astroneer server startup and recovery and forwarding game UDP traffic in K3s and Kubernetes. The CLI checks a running game instance against its authenticated checker. The [PRD](docs/PRD.md) and [SPEC](docs/SPEC.md) describe the two planned runtime modes.
+A Rust service for Astroneer server management in K3s and Kubernetes. The control process reports registered game state over internal HTTPS. The CLI checks one running game against its authenticated checker.
+
+## Read registered server status
+
+Run `astro-router control` in a Pod with the standard projected ServiceAccount CA and token. Grant the account `get` on the named StatefulSets and Pods in `astro-servers`. Mount the [JSON registry](docs/SPEC.md#registered-status) and the controller's TLS material. Set the three `ROUTER_CHECKER_*` variables in the next section and the following listener settings.
+
+```sh
+export ROUTER_REGISTRY_FILE=/etc/astro-router/servers.json
+export ROUTER_CONTROL_LISTEN=0.0.0.0:8443
+export ROUTER_CONTROL_TLS_CERT_FILE=/run/control/tls.crt
+export ROUTER_CONTROL_TLS_KEY_FILE=/run/control/tls.key
+export ROUTER_CONTROL_CLIENT_CA_FILE=/run/control/api-client-ca.crt
+astro-router control
+```
+
+From `astro-api`, use its dedicated control client certificate to request `GET https://astro-router-control.astro-router.svc:8443/servers/factory`. Read `observed_state` and `reason` in the JSON response to distinguish a stopped server, a loading game, a checker outage, and a fresh ready observation. The [SPEC](docs/SPEC.md#registered-status) lists all states and failure responses.
 
 ## Check a game instance
 
@@ -21,7 +36,7 @@ For `factory`, the CLI requests `https://factory-checker.astro-servers.svc:8443/
 | `1` | `not ready` means the observation failed a readiness check. Transport and response failures write a diagnostic to stderr instead. |
 | `2` | Check command arguments and TLS configuration. |
 
-## Planned runtime modes
+## Planned lifecycle and relay operations
 
 | Mode | Role |
 | --- | --- |
