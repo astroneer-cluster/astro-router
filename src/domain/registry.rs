@@ -64,7 +64,7 @@ impl Registry {
         self.0.get(id)
     }
 
-    pub(crate) fn servers(&self) -> impl ExactSizeIterator<Item = &Server> {
+    pub fn servers(&self) -> impl ExactSizeIterator<Item = &Server> {
         self.0.values()
     }
 }

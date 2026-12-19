@@ -45,10 +45,35 @@ Project `desired_state` from the StatefulSet's requested replicas. Zero means `s
 
 ### Lifecycle operations
 
-- Use `GET /servers/{id}`, `POST /servers/{id}/start`, `POST /servers/{id}/stop`, and `GET /operations/{id}` as the initial internal control API routes.
-- Persist each server's desired state and operator intent to stop it or put it in maintenance. Return an operation ID for a new start request, coalesce matching transitions, and return a conflict when the opposite transition is in progress.
-- Move from `starting` to `ready` after confirming a fresh check for the current Pod, the game UDP binding, an RCON response, and an active world. Distinguish failures that affect only the checker from game Pod failures.
-- Default to graceful shutdown. Verify that the existing world shuts down cleanly and its PVC is preserved. If a failed node may still be writing to the existing volume, verify that those writes are fenced before attaching the volume to a new Pod.
+Enable lifecycle operations with `ROUTER_LIFECYCLE_ENABLED=true` on **one controller replica**. The default is read-only control. The router requires the dedicated API client certificate and these delegated headers on lifecycle requests.
+
+- `X-Astro-Actor` contains a verified caller ID of 1–128 ASCII letters, digits or characters from `._:@-`.
+- `X-Astro-Permission` is `view` or `operate`. The operate grant includes view.
+- `X-Astro-Server-Id` selects the registered server. It must match the path on submission.
+
+Submit an empty `POST /servers/{id}/start` or `POST /servers/{id}/stop` with operate permission and one `Idempotency-Key` of 1–128 visible ASCII characters without spaces. Response codes are 202 for newly accepted or active work and 200 for a completed replay. Use `GET /operations/{id}` with view permission and a submitting or joining actor to obtain a 200 response. The JSON shape is the same for both calls.
+
+```json
+{"server_id":"factory","operation_id":"router-12e2b724-bc04-4e14-816f-1700c6813284","action":"start","state":"queued","reason":null}
+```
+
+Return `400` for invalid body or key, `403` for missing, duplicated or invalid delegation or insufficient permission, `404` for an unknown server or missing or out-of-scope operation, `409` for opposing in-progress transitions or maintenance, and `503` for unavailable state or request capacity. Return stable reasons for completed operations. Operations move from `queued` to `running`, then `succeeded`, `failed` or `interrupted`.
+
+### Persistence and reconciliation
+
+Precreate one ConfigMap named `astro-router-state-{id}` in `astro-router` per registered server. Grant named `get` and `update` to router control only. Seed `data["state.json"]` with the following JSON and keep the field across redeployments.
+
+```json
+{"server_id":"factory","intent":"automatic","operations":[]}
+```
+
+Persist the intent, operation ID, deadline, request associations, retry status and result with a `resourceVersion` precondition. Fail closed on absent or invalid state. Replays match by server, actor, action and key. Matching concurrent transitions share one operation. Retain each association while active and for 24 hours after completion. At 512 associations per server reject additional requests while permitting replays. Each joining key counts toward the limit. Use a fresh key per command.
+
+Reconcile from the latest state on restart. Only update the registered StatefulSet's `scale` subresource to zero or one, with a current version and a safe PVC retention policy. Let the platform perform graceful termination and wait for the Pod to disappear. A running StatefulSet already requesting a game needs a fresh matching probe for completion. Wait for Kubernetes during rescheduling or container recovery. Keep a checker-only outage separate from the game state. Startup has a 15-minute deadline and stopping has a five-minute deadline.
+
+Use automatic recovery for `always_on`. Preserve explicit stop across process restarts. Keep `on_demand` idle until an explicit start. Bound recovery attempts and back off on transient failures. To enter maintenance, quiesce the controller and update intent to `maintenance` in the named ConfigMap. Clear it with another explicit edit to `automatic` or `stopped` before resuming normal control. Preserve the operation history when editing intent. A maintenance interruption ends an outstanding operation. Multi-controller deployment requires Lease coordination in a later increment.
+
+Verify actual world saving, PVC retention and restoration separately in the [cluster lifecycle tests](https://github.com/astroneer-cluster/astroneeer-cluster/issues/4). The [shared operation contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#single-controller-lifecycle) covers API delegation and deployment.
 
 ## Checker readiness
 

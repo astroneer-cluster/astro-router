@@ -36,6 +36,12 @@ For `factory`, the CLI requests `https://factory-checker.astro-servers.svc:8443/
 | `1` | `not ready` means the observation failed a readiness check. Transport and response failures write a diagnostic to stderr instead. |
 | `2` | Check command arguments and TLS configuration. |
 
+## Enable single-controller lifecycle
+
+Use one controller replica with the `Recreate` deployment strategy. Precreate a dedicated state ConfigMap for every registration, grant only named ConfigMap reads and updates in `astro-router`, and grant named `statefulsets/scale` updates in `astro-servers`. Set `ROUTER_LIFECYCLE_ENABLED=true` after [seeding the durable state](docs/SPEC.md#persistence-and-reconciliation). Preserve this state across controller upgrades.
+
+The authenticated API can submit an empty `POST /servers/factory/start` or `POST /servers/factory/stop`, then poll `GET /operations/{id}`. Use the [delegated headers and idempotency contract](docs/SPEC.md#lifecycle-operations). The controller rechecks the current Pod and the game checker before confirming startup. It scales down gracefully and waits for the game Pod to disappear before confirming a stop.
+
 ## Relay static UDP endpoints
 
 Run the relay in a separate Pod with the registered servers file and no service account token. Map each public endpoint to its registry listener port. The relay forwards to `{server_id}-game.astro-servers.svc:8777` and replies through the same listener.
@@ -46,10 +52,6 @@ astro-router relay
 ```
 
 For directly assigned addresses, set `ROUTER_RELAY_BIND_MODE=endpoint`. See the [relay contract](docs/SPEC.md#static-relay) for supported mappings, flow limits and Service replacement.
-
-## Planned lifecycle operations
-
-The `control` mode starts and stops a registered server by changing its StatefulSet replicas between `0` and `1`. The lifecycle implementation uses fresh checker results and preserves the operator's stop intent and the world's PVC.
 
 ## Local build and verification
 

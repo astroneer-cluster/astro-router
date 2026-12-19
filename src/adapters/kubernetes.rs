@@ -1,5 +1,7 @@
 use std::{fs, time::Duration};
 
+mod lifecycle;
+
 use reqwest::{Certificate, Client, StatusCode, redirect};
 use serde::{Deserialize, de::DeserializeOwned};
 
@@ -63,20 +65,29 @@ impl Kubernetes {
     }
 }
 
+async fn token() -> Result<String, Unavailable> {
+    // Kubelet refreshes projected ServiceAccount tokens while the process runs.
+    let token = tokio::fs::read_to_string(format!("{SERVICE_ACCOUNT}/token"))
+        .await
+        .map_err(|_| Unavailable)?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(Unavailable);
+    }
+    Ok(token.to_owned())
+}
+
+fn set_url(id: &str) -> String {
+    format!("{API}/apis/apps/v1/namespaces/astro-servers/statefulsets/{id}")
+}
+
 impl Workloads for Kubernetes {
     async fn read(&self, server: &Server) -> Result<Workload, Unavailable> {
-        // Kubelet refreshes projected ServiceAccount tokens while the process runs.
-        let token = tokio::fs::read_to_string(format!("{SERVICE_ACCOUNT}/token"))
-            .await
-            .map_err(|_| Unavailable)?;
-        let token = token.trim();
-        if token.is_empty() {
-            return Err(Unavailable);
-        }
+        let token = token().await?;
         let id = &server.server_id;
-        let set = format!("{API}/apis/apps/v1/namespaces/astro-servers/statefulsets/{id}");
+        let set = set_url(id);
         let pod = format!("{API}/api/v1/namespaces/astro-servers/pods/{id}-0");
-        let (set, pod) = tokio::try_join!(self.get(set, token), self.get(pod, token))?;
+        let (set, pod) = tokio::try_join!(self.get(set, &token), self.get(pod, &token))?;
         assess(id, set.ok_or(Unavailable)?, pod)
     }
 }

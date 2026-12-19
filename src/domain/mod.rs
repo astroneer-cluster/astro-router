@@ -1,6 +1,7 @@
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 
+pub mod lifecycle;
 pub mod registry;
 
 const MAX_SAMPLE_AGE_MS: u64 = 30_000;

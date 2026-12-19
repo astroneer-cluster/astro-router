@@ -1,3 +1,5 @@
+pub mod lifecycle;
+
 use crate::domain::{
     CheckerStatus, GameInstance, Observation,
     registry::{Policy, Server},

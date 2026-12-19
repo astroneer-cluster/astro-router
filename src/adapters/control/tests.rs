@@ -1,10 +1,26 @@
 use super::*;
-use crate::application::{Unavailable, Workload};
+use crate::application::{Unavailable, Workload, Workloads};
+use crate::domain::lifecycle::{Action, State};
 use crate::domain::{CheckerStatus, GameInstance, registry::Server};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use reqwest::{Certificate, Client, Identity};
 
-struct TestCluster;
+#[derive(Default)]
+struct TestCluster(std::sync::Mutex<Option<State>>);
+
+impl Platform for TestCluster {
+    type Version = ();
+    async fn load(&self, _: &Server) -> Result<(State, ()), Unavailable> {
+        Ok((self.0.lock().unwrap().clone().ok_or(Unavailable)?, ()))
+    }
+    async fn save(&self, _: &Server, state: &State, _: ()) -> Result<(), Unavailable> {
+        *self.0.lock().unwrap() = Some(state.clone());
+        Ok(())
+    }
+    async fn scale(&self, _: &Server, _: Action) -> Result<(), Unavailable> {
+        panic!("HTTP submission must be asynchronous");
+    }
+}
 
 impl Workloads for TestCluster {
     async fn read(&self, server: &Server) -> Result<Workload, Unavailable> {
@@ -52,11 +68,12 @@ async fn control_requires_api_identity_and_exposes_only_registered_reads() {
         {"server_id":"factory","policy":"on_demand","endpoint":"192.0.2.1:8777","listener_port":18777},
         {"server_id":"second","policy":"always_on","endpoint":"192.0.2.2:8777","listener_port":18778}
     ]}"#).unwrap();
-    let app = Control {
+    let app = Control::new(
         registry,
-        workloads: TestCluster,
-        checker: TestCluster,
-    };
+        TestCluster::default(),
+        TestCluster::default(),
+        false,
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}/servers", listener.local_addr().unwrap());
     let task = tokio::spawn(serve(listener, tls, app));
@@ -99,4 +116,74 @@ async fn control_requires_api_identity_and_exposes_only_registered_reads() {
         503
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn lifecycle_requires_scoped_delegation_and_tracks_joining_actors() {
+    use axum::body::{Body, to_bytes};
+    let registry=Registry::parse(r#"{"servers":[{"server_id":"factory","policy":"on_demand","endpoint":"192.0.2.1:8777","listener_port":18777}]}"#).unwrap();
+    let platform = TestCluster::default();
+    *platform.0.lock().unwrap() = Some(
+        serde_json::from_str(r#"{"server_id":"factory","intent":"automatic","operations":[]}"#)
+            .unwrap(),
+    );
+    let app = Control::new(registry, platform, TestCluster::default(), true);
+    let request = |method, path: &str, actor: &str, permission: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("X-Astro-Actor", actor)
+            .header("X-Astro-Permission", permission)
+            .header("X-Astro-Server-Id", "factory")
+    };
+    let call =
+        |actor: &str, grant: &str| request(Method::POST, "/servers/factory/start", actor, grant);
+    let post = |actor: &str| call(actor, "operate").header("Idempotency-Key", "a");
+    let empty = |builder: axum::http::request::Builder| builder.body(Body::empty()).unwrap();
+    assert_eq!(app.handle(empty(call("actor", "view"))).await.status(), 403);
+    assert_eq!(
+        app.handle(empty(post("actor").header("X-Astro-Actor", "actor2")))
+            .await
+            .status(),
+        403
+    );
+    assert_eq!(
+        app.handle(empty(call("actor", "operate"))).await.status(),
+        400
+    );
+    assert_eq!(
+        app.handle(empty(post("actor").header("Idempotency-Key", "b")))
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(
+        app.handle(post("actor").body(Body::from("{}")).unwrap())
+            .await
+            .status(),
+        400
+    );
+    let mut operation = None;
+    for actor in ["actor", "actor2"] {
+        let response = app.handle(empty(post(actor))).await;
+        assert_eq!(response.status(), 202);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["action"], "start");
+        assert_eq!(value["state"], "queued");
+        if let Some(previous) = operation.replace(value.clone()) {
+            assert_eq!(previous, value);
+        }
+    }
+    let stop = request(Method::POST, "/servers/factory/stop", "actor", "operate")
+        .header("Idempotency-Key", "c");
+    assert_eq!(app.handle(empty(stop)).await.status(), 409);
+    let path = format!(
+        "/operations/{}",
+        operation.unwrap()["operation_id"].as_str().unwrap()
+    );
+    for (actor, code) in [("actor", 200), ("actor2", 200), ("stranger", 404)] {
+        let poll = request(Method::GET, &path, actor, "view");
+        assert_eq!(app.handle(empty(poll)).await.status(), code);
+    }
 }
