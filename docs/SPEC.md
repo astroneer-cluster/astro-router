@@ -1,23 +1,41 @@
 # astro-router SPEC
 
-## 실행 모드
+## Runtime modes
 
-| 모드 | 입력과 동작 |
+| Mode | Inputs and behavior |
 | --- | --- |
-| `control` | `astro-api`의 내부 기동·정지 요청을 받고, 등록된 `server_id`의 Kubernetes StatefulSet을 `0 ↔ 1`로 조정합니다. 클러스터 멀티노드 배치에서는 활성 리더가 제어합니다. |
-| `relay` | 할당된 VIP와 `8777/UDP`가 매핑된 수신 소켓에서 데이터그램을 받아, 설정된 게임 Service로 전달합니다. Kubernetes 변경 권한 없이 실행합니다. |
+| `control` | Accepts internal start and stop requests from `astro-api` and scales the Kubernetes StatefulSet for the registered `server_id` between `0` and `1`. The active leader also validates dynamic registry entries and distributes routes. |
+| `relay` | Receives datagrams on a listener socket mapped to the assigned VIP and `8777/UDP`, and forwards them to the assigned game Service. Receives dynamic routes from `control` with no Kubernetes write permissions. |
 
-## 제어 계약
+## Control contract
 
-- `GET /servers/{id}`, `POST /servers/{id}/start`, `POST /servers/{id}/stop`, `GET /operations/{id}`를 내부 제어 API의 초기 경로로 사용합니다.
-- 서버별 목표 상태와 운영자 정지·점검 의도를 저장합니다. 새 시작은 작업 ID로 반환하고, 같은 전환은 합치며, 진행 중인 반대 전환에는 충돌을 반환합니다.
-- `starting`에서 `ready` 전이는 현재 Pod의 최신 검사, 게임 UDP 바인딩, RCON 응답과 활성 월드가 모두 확인된 뒤 발생합니다. 체커 단독 장애와 게임 Pod 장애를 구별합니다.
-- 정지는 강제 삭제를 기본으로 하지 않습니다. 기존 월드가 정상 종료하고 PVC가 보존되는지 확인합니다. 노드 장애에서 기존 볼륨 쓰기가 유지될 수 있으면 새 Pod에서 볼륨을 연결하기 전에 차단 여부를 확인합니다.
+- Use `GET /servers/{id}`, `POST /servers/{id}/start`, `POST /servers/{id}/stop`, and `GET /operations/{id}` as the initial internal control API routes.
+- Persist each server's desired state and operator intent to stop it or put it in maintenance. Return an operation ID for a new start request, coalesce matching transitions, and return a conflict when the opposite transition is in progress.
+- Move from `starting` to `ready` after confirming a fresh check for the current Pod, the game UDP binding, an RCON response, and an active world. Distinguish failures that affect only the checker from game Pod failures.
+- Default to graceful shutdown. Verify that the existing world shuts down cleanly and its PVC is preserved. If a failed node may still be writing to the existing volume, verify that those writes are fenced before attaching the volume to a new Pod.
 
-## UDP 계약
+## UDP contract
 
-등록 테이블의 키는 외부 `IP:포트` 또는 로드밸런서가 이를 매핑한 고유 릴레이 수신 포트입니다. 두 다른 DNS 이름이 같은 IP와 `8777/UDP`를 가리키는 경우 경로를 구별할 수 없습니다. 수신 IP가 다른 경우 두 서버 모두 외부 `8777/UDP`를 쓰고 내부 Service 포트를 다르게 매핑할 수 있습니다. 사용자 데이터그램은 변경하지 않으며, 서버·클라이언트별 흐름과 유휴 제한을 적용합니다.
+The routing table uses the external `IP:port` or the unique relay listener port that the load balancer maps it to. Two DNS names pointing to the same IP and `8777/UDP` are indistinguishable to the router. With different destination IPs, both servers can use public `8777/UDP` and map it to different internal Service ports. Forward client datagrams unchanged and apply per-server and per-client flow tracking and idle limits.
 
-## 소스 경계와 검증
+## Dynamically provisioned servers
 
-상태 전이와 경로의 유효성은 `domain`, 시작·정지 및 재조정 유스케이스는 `application`, Kubernetes·체커 클라이언트와 UDP 전달은 `adapters`에 배치할 계획입니다. 현재 크레이트는 CLI 진입점만 제공합니다. 상태 전이, 멱등성, StatefulSet 권한과 왕복 UDP 포트 보존을 테스트합니다.
+`astro-api` creates the game resources in `astro-servers` and initially sets the StatefulSet to zero replicas. The controller has read access to the namespaced `AstroneerServer` registry, the `astro-route-reservations` ConfigMap, and the workload, PVC, and Service metadata it validates. It retains ownership of the `statefulsets/scale` writes. See the [dynamic server provisioning contract](../../astroneeer-cluster/docs/SPEC.md#dynamic-server-provisioning).
+
+1. Reconcile entries after `astro-api` reports `resourcesPrepared` for the current registry revision. Verify the registry UID owns the slot in the reservation record. Check that the configured ingress IPv4 maps from `8777/UDP` to the reserved relay listener port. Validate the expected StatefulSet and Services in `astro-servers` and confirm the game Service selects only this server. Resolve the game and checker destinations from their approved Service names and ports. Reject arbitrary destination URLs, duplicate server IDs, duplicate public endpoints, and duplicate listener ports. Include existing static assignments when checking for conflicts.
+2. Install the route before the initial start. Expose `route.state` as `pending`, `installed`, or `rejected` through the existing `GET /servers/{id}` endpoint. Return the applied `route.revision` with `installed` only when at least one relay serves the slot and every relay eligible to receive traffic for the slot has acknowledged that revision. `installed` confirms relay configuration and does not certify an external connection.
+3. Accept the initial `POST /servers/{id}/start` from authenticated `astro-api` with `route_revision` in the JSON body. Require that it match the installed revision. Deduplicate by server, caller, operation type, and the stable `Idempotency-Key` sent by `astro-api`. Persist the lifecycle operation so retries after controller failover return the existing operation ID. Check that any existing PVC has the current registration UID before scaling to one replica. Use `GET /operations/{id}` to report the result. A successful result requires a matching server ID and a fresh checker result for the current game Pod with `local.state=ready`, `local.udp_bound=true`, `local.rcon_responded=true`, and a nonempty `world.name`. Keep external join verification separate.
+4. Forward startup UDP to the assigned game Service once its Pod endpoint appears so the launcher can complete its network checks before local readiness. Configure `publishNotReadyAddresses: true` on that game Service and keep the checker health endpoint reachable internally during startup. Keep the game target port at `8777/UDP`. During startup, forward without synthesizing a game response and drop traffic when the assigned backend is missing. [Kubernetes EndpointSlice conditions](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/#conditions)
+
+### Relay route delivery
+
+| Internal API | Contract |
+| --- | --- |
+| `GET /internal/relay/routes` | The active controller returns a short-lived complete route snapshot with a snapshot ID and each entry's server ID, registry revision, listener port, and approved game Service target. |
+| `POST /internal/relay/routes/{snapshot_id}/ack` | A relay acknowledges a snapshot after installing its routes and binding the required sockets. The controller verifies the relay workload identity and Pod UID and ignores acknowledgements from replaced Pods or stale snapshots. |
+
+Apply complete valid snapshots atomically. Bind the relay's readiness to installation of a current snapshot and stop forwarding a dynamic route when its configuration expires or becomes invalid. Before marking a route installed, check the associated ingress Services' EndpointSlices and accept acknowledgements only from the Pods currently eligible to serve the route. On controller leader change, refresh route validation and relay acknowledgements before reporting installation. On relay restart, obtain and acknowledge the current snapshot before accepting traffic. The relay drops datagrams for an unbound or invalid slot.
+
+## Source boundaries and verification
+
+The planned `domain` handles state transitions and route validation, `application` holds start, stop, and reconciliation use cases, and `adapters` implements Kubernetes and checker clients and UDP forwarding. The current crate provides only a CLI entry point. Test state transitions, idempotency, StatefulSet permissions, and port preservation on the UDP round trip. For dynamic routes, include concurrent registrations, stale relay acknowledgements, controller leader changes, and launcher UDP probes before checker readiness. Confirm that an invalid reservation or missing backend cannot send a datagram to another world.
