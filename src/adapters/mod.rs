@@ -14,10 +14,14 @@ use crate::{
 
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 
-pub fn check_route(server_id: &str, uid: &str, revision: &str) -> Result<String, String> {
+fn registered_servers() -> Result<Registry, String> {
     let registry = credential("ROUTER_REGISTRY_FILE")?;
-    let registry =
-        Registry::parse(std::str::from_utf8(&registry).map_err(|_| "invalid registry encoding")?)?;
+    Registry::parse(std::str::from_utf8(&registry).map_err(|_| "invalid registry encoding")?)
+        .map_err(Into::into)
+}
+
+pub fn check_route(server_id: &str, uid: &str, revision: &str) -> Result<String, String> {
+    let registry = registered_servers()?;
     let reservations = credential("ROUTER_RESERVATIONS_FILE")?;
     let inventory = Inventory::parse(&reservations, &registry)?;
     let candidate = inventory.candidate(server_id, uid, revision)?;

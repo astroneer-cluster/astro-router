@@ -12,6 +12,7 @@ const USAGE: &str = "Usage: astro-router [--help]
        astro-router control
        astro-router relay
        astro-router check-route <server-id> <registration-uid> <route-revision>
+       astro-router check-route-resources <server-id> <origin-service> <origin-port>
        astro-router compose-runtime <server-id> <status|start|stop>
        astro-router check-readiness <server-id> <pod-uid> <game-started-at>";
 
@@ -42,6 +43,20 @@ async fn main() -> ExitCode {
                     eprintln!("astro-router: {error}");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        [command, server, origin, port] if command == "check-route-resources" => {
+            let (Some(id), Some(origin), Some(port)) =
+                (server.to_str(), origin.to_str(), port.to_str())
+            else {
+                return config_error(USAGE);
+            };
+            match adapters::kubernetes::routes::check(id, origin, port).await {
+                Ok(observation) => {
+                    println!("{observation}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => config_error(&error),
             }
         }
         [command, server, uid, revision] if command == "check-route" => {

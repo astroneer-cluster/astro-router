@@ -2,6 +2,7 @@ use std::fs;
 
 mod election;
 mod lifecycle;
+pub mod routes;
 
 use reqwest::{Certificate, Client, StatusCode, redirect};
 use serde::{Deserialize, de::DeserializeOwned};
