@@ -85,6 +85,24 @@ Only the holder binds the control socket and runs lifecycle workers. A follower 
 
 The Lease coordinates cooperating controllers. Kubernetes evaluates each write independently, so a Lease check cannot atomically fence an outstanding write to another resource or prevent a partitioned storage writer. Keep this opt-in exercise scoped to the single test node. Multi-node activation requires independent storage fencing and reconnection verification in [the failover plan](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/kubernetes-multinode.md#failover-verification-checklist).
 
+## Local Compose runtime
+
+On a Linux Docker host, run `astro-router compose-runtime <server-id> <status|start|stop>` to operate an already installed project. The local operator needs the Docker CLI, Compose plugin, access to `/var/run/docker.sock` and GNU `/usr/bin/timeout`. Keep these privileges confined to the host adapter. Set `ROUTER_COMPOSE_REGISTRY_FILE` to an operator-owned JSON file like this one.
+
+```json
+{"projects":[{"server_id":"factory","directory":"/srv/astroneer/factory"}]}
+```
+
+Use the registered server ID as the Compose project name and the checker ID. Require unique server IDs and canonical absolute directories. The selected directory must contain regular `compose.yml` and `compose.checker.yml` files from a trusted installation. Install and update projects separately. Use a fixed argument list with the registered project, directory and both files. Refuse arbitrary command arguments, simultaneous mutations in one directory and foreign projects with the same name.
+
+Read `docker compose ps --all` before changing state. Require exactly one regular container per service, `astroneer` and `checker`, each with the registered project name and working directory. Return JSON with `server_id`, `astroneer` and `checker` Docker states. Running containers describe the runtime only. World readiness depends on the checker.
+
+Use Compose `start` to bring up both services and `stop` to shut them down with their configured grace periods. Skip mutations when the target already holds. Defer startup during Docker recovery. Report paused, dead, removing or ambiguous instances without mutating them. Allow ten seconds per inspection and five minutes per start or stop command, followed by a two-second kill grace period. Reinspect after a successful change and require both services running for start, or created/exited for stop. Return a nonzero exit on failure, timeout or a pending transition. After an ambiguous result, inspect again before retrying. Preserve the installed containers, port mappings and world mounts.
+
+After an independent game restart, a running checker can retain the previous network namespace with `network_mode: service:astroneer`. If the game serves UDP but the checker reports `udp_port_not_bound`, compare both network namespaces. When they differ, stop just the checker in that project and run `compose-runtime <server-id> start` to rejoin the running game's network. Verify the new sample through `run/checker.sock`.
+
+Check two isolated direct-publish projects with simulated game processes and real checkers, including both stopped, checker-only stop, replay and cross-project isolation. Exercise invalid registrations, mismatched runtime identities, Docker recovery and timeouts with fixtures. The [Compose lifecycle follow-up](https://github.com/astroneer-cluster/astro-router/issues/9) adds the permission-restricted Unix control socket, durable operation reconciliation and current-instance readiness through `run/checker.sock`.
+
 ## Checker readiness
 
 The controller reads `GET https://{server_id}-checker.astro-servers.svc:8443/status` for the selected server. Use the platform-approved server ID, verify the checker CA and service hostname, and present a router health client certificate. Limit the call to three seconds and accept an HTTP 200 JSON response of at most 64 KiB. Use the cluster checker CA for trust and connect directly to the registered Service without redirects.

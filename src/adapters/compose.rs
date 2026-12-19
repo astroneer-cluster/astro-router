@@ -1,0 +1,226 @@
+use std::{
+    collections::HashSet,
+    env, fs,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::{lifecycle::Action, valid_server_id};
+
+// Ask Compose for only the identity and state fields. Labels in its default
+// JSON output are comma-separated and can themselves contain commas.
+const PS_FORMAT: &str = concat!(
+    r#"{"project":{{json .Project}},"#,
+    r#""directory":{{json (.Label "com.docker.compose.project.working_dir")}},"#,
+    r#""service":{{json .Service}},"state":{{json .State}},"#,
+    r#""oneoff":{{json (.Label "com.docker.compose.oneoff")}}}"#,
+);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registry {
+    projects: Vec<Project>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Project {
+    server_id: String,
+    directory: PathBuf,
+}
+
+impl Registry {
+    fn select(&self, id: &str) -> Result<&Project, &'static str> {
+        let mut ids = HashSet::new();
+        let mut paths = HashSet::new();
+        for project in &self.projects {
+            if !valid_server_id(&project.server_id)
+                || !ids.insert(&project.server_id)
+                || !paths.insert(&project.directory)
+                || !project.directory.is_absolute()
+            {
+                return Err("invalid or duplicate Compose registration");
+            }
+        }
+        self.projects
+            .iter()
+            .find(|project| project.server_id == id)
+            .ok_or("unknown Compose server")
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Created,
+    Exited,
+    Running,
+    Restarting,
+    Removing,
+    Paused,
+    Dead,
+}
+
+#[derive(Deserialize)]
+struct Container {
+    project: String,
+    directory: PathBuf,
+    service: String,
+    oneoff: String,
+    state: State,
+}
+
+#[derive(Serialize)]
+struct Runtime<'a> {
+    server_id: &'a str,
+    astroneer: State,
+    checker: State,
+}
+
+impl Runtime<'_> {
+    fn reached(&self, target: Action) -> bool {
+        [self.astroneer, self.checker]
+            .into_iter()
+            .all(|state| match target {
+                Action::Start => state == State::Running,
+                Action::Stop => matches!(state, State::Created | State::Exited),
+            })
+    }
+
+    fn check_transition(&self, target: Action) -> Result<(), &'static str> {
+        for state in [self.astroneer, self.checker] {
+            match state {
+                State::Restarting if target == Action::Start => {
+                    return Err("Docker recovery in progress");
+                }
+                State::Removing | State::Paused | State::Dead => {
+                    return Err("unsafe Compose runtime state");
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Project {
+    fn lock(&self) -> Result<fs::File, &'static str> {
+        let canonical =
+            fs::canonicalize(&self.directory).map_err(|_| "missing project directory")?;
+        if !canonical.is_dir() || canonical.as_os_str() != self.directory.as_os_str() {
+            return Err("noncanonical project directory");
+        }
+        let directory = fs::File::open(canonical).map_err(|_| "cannot open project directory")?;
+        directory
+            .try_lock()
+            .map_err(|_| "Compose project is busy")?;
+        for name in ["compose.yml", "compose.checker.yml"] {
+            if !self
+                .directory
+                .join(name)
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_file())
+            {
+                return Err("expected regular Compose files");
+            }
+        }
+        Ok(directory)
+    }
+
+    fn command(&self, action: Option<Action>) -> Result<Vec<u8>, &'static str> {
+        let mut command = Command::new("/usr/bin/timeout");
+        let deadline = if action.is_some() { "300s" } else { "10s" };
+        command
+            .env_clear()
+            .env(
+                "PATH",
+                env::var_os("PATH").ok_or("missing executable search path")?,
+            )
+            .args([
+                "--kill-after=2s",
+                deadline,
+                "docker",
+                "--host",
+                "unix:///var/run/docker.sock",
+                "compose",
+                "--project-name",
+                &self.server_id,
+                "--project-directory",
+            ])
+            .arg(&self.directory)
+            .arg("--file")
+            .arg(self.directory.join("compose.yml"))
+            .arg("--file")
+            .arg(self.directory.join("compose.checker.yml"));
+        match action {
+            None => command.args(["ps", "--all", "--format", PS_FORMAT]),
+            Some(Action::Start) => command.arg("start"),
+            Some(Action::Stop) => command.arg("stop"),
+        };
+        let output = command
+            .args(["astroneer", "checker"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| "cannot execute Compose command")?;
+        match output.status.code() {
+            Some(0) => Ok(output.stdout),
+            Some(124) | None => Err("Compose command timed out or was interrupted"),
+            _ => Err("Compose command failed"),
+        }
+    }
+
+    fn inspect(&self) -> Result<Runtime<'_>, &'static str> {
+        let rows = self.command(None)?;
+        let mut game = None;
+        let mut checker = None;
+        for row in serde_json::Deserializer::from_slice(&rows).into_iter::<Container>() {
+            let row = row.map_err(|_| "invalid Compose status")?;
+            if row.project != self.server_id
+                || row.directory != self.directory
+                || !row.oneoff.eq_ignore_ascii_case("false")
+            {
+                return Err("untrusted Compose container");
+            }
+            match row.service.as_str() {
+                "astroneer" if game.is_none() => game = Some(row.state),
+                "checker" if checker.is_none() => checker = Some(row.state),
+                _ => return Err("unexpected or duplicate Compose container"),
+            }
+        }
+        Ok(Runtime {
+            server_id: &self.server_id,
+            astroneer: game.ok_or("missing game container")?,
+            checker: checker.ok_or("missing checker container")?,
+        })
+    }
+}
+
+pub fn run(id: &str, verb: &str) -> Result<String, &'static str> {
+    let action = match verb {
+        "status" => None,
+        "start" => Some(Action::Start),
+        "stop" => Some(Action::Stop),
+        _ => return Err("expected status, start or stop"),
+    };
+    let bytes = super::credential("ROUTER_COMPOSE_REGISTRY_FILE")
+        .map_err(|_| "cannot load ROUTER_COMPOSE_REGISTRY_FILE")?;
+    let registry: Registry =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid Compose registry")?;
+    let project = registry.select(id)?;
+    let _lock = project.lock()?;
+    let mut runtime = project.inspect()?;
+    if let Some(target) = action
+        && !runtime.reached(target)
+    {
+        runtime.check_transition(target)?;
+        project.command(action)?;
+        runtime = project.inspect()?;
+        if !runtime.reached(target) {
+            return Err("Compose transition still pending");
+        }
+    }
+    serde_json::to_string(&runtime).map_err(|_| "cannot encode Compose runtime")
+}
