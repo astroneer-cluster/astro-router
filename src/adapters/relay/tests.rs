@@ -36,6 +36,32 @@ async fn round_trip(
 }
 
 #[tokio::test]
+async fn forwards_to_the_registered_game_port_and_defaults_existing_routes_to_8777() {
+    let backend_ip = Ipv4Addr::new(127, 0, 0, 2);
+    let backend = bind(backend_ip, 0).await;
+    let port = backend.local_addr().unwrap().port();
+    let registry = Registry::parse(&serde_json::json!({"servers":[
+        {"server_id":"factory","policy":"on_demand","endpoint":format!("192.0.2.1:{port}"),
+         "listener_port":port, "game_service_port":port},
+        {"server_id":"second","policy":"on_demand","endpoint":"192.0.2.2:8777","listener_port":18778}
+    ]}).to_string()).unwrap();
+    let legacy = Target::registered(registry.get("second").unwrap());
+    assert_eq!(legacy.host, "second-game.astro-servers.svc");
+    assert_eq!(legacy.port, 8777);
+    let mut target = Target::registered(registry.get("factory").unwrap());
+    assert_eq!(target.host, "factory-game.astro-servers.svc");
+    assert_eq!(target.port, port);
+    // Substitute only the Kubernetes DNS name with the loopback backend.
+    target.host = backend_ip.to_string();
+    let listener = bind(Ipv4Addr::LOCALHOST, port).await;
+    let address = listener.local_addr().unwrap();
+    let client = bind(Ipv4Addr::LOCALHOST, 0).await;
+    let relay = tokio::spawn(forward(listener, target, FlowLimits::default()));
+    round_trip(&client, address, &backend, b"hello", b"factory").await;
+    relay.abort();
+}
+
+#[tokio::test]
 async fn preserves_destination_and_payload_for_both_socket_layouts() {
     for distinct_ips in [true, false] {
         let first_ip = Ipv4Addr::LOCALHOST;

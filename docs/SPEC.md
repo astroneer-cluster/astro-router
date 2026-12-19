@@ -5,7 +5,7 @@
 | Mode | Inputs and behavior |
 | --- | --- |
 | `control` | Accepts internal start and stop requests from `astro-api` and scales the Kubernetes StatefulSet for the registered `server_id` between `0` and `1`. The active leader also validates dynamic registry entries and distributes routes. |
-| `relay` | Receives datagrams on a listener socket mapped to the assigned VIP and `8777/UDP`, and forwards them to the assigned game Service. Receives dynamic routes from `control` with no Kubernetes write permissions. |
+| `relay` | Receives datagrams on a listener socket mapped to the assigned UDP endpoint and forwards them to the assigned game Service. Receives dynamic routes from `control` with no Kubernetes write permissions. |
 
 ## Control contract
 
@@ -18,7 +18,7 @@ Load the immutable registry from the JSON file named by `ROUTER_REGISTRY_FILE` a
 ```json
 {
   "servers": [
-    {"server_id":"factory","policy":"on_demand","endpoint":"192.0.2.1:8777","listener_port":18777},
+    {"server_id":"factory","policy":"on_demand","endpoint":"192.0.2.1:35769","listener_port":35769,"game_service_port":35769},
     {"server_id":"second","policy":"always_on","endpoint":"192.0.2.2:8777","listener_port":18778}
   ]
 }
@@ -121,7 +121,11 @@ The routing table uses the external `IP:port` or the unique relay listener port 
 
 Run `astro-router relay` with `ROUTER_REGISTRY_FILE`. In the default `listener` mode, bind each registered `listener_port` on the IPv4 wildcard address. The ingress load balancer maps each public endpoint to its dedicated listener port. Set `ROUTER_RELAY_BIND_MODE=endpoint` to bind the registered IPv4 `endpoint` directly when the relay host owns each address. Replies use the same listener socket that received the datagram. Open all configured listeners before forwarding any traffic. Reject empty registries or registries with more than 128 listeners.
 
-Resolve each backend exclusively from `{server_id}-game.astro-servers.svc:8777`. Use a connected backend socket per client IP and port on each listener so responses reach only the originating client. Limit each relay to 1024 live flows, 128 per listener, and 32 per source IP on each listener. Expire a flow after 60 seconds without client traffic and cap its outstanding client queue at four datagrams. Bound each new backend DNS lookup to one second. Drop traffic when a flow is unavailable or full. The relay uses no Kubernetes credentials and forwards startup traffic as soon as the assigned Service has a working Pod endpoint. It does not consult world readiness or synthesize a response.
+Resolve each backend exclusively from `{server_id}-game.astro-servers.svc` and its registered `game_service_port`. This optional integer defaults to 8777 when omitted. Reject zero, null, invalid and out-of-range ports. Existing direct registries continue to map listeners such as 18777 and 18778 to UDP 8777 on distinct Services.
+
+For the [Playit pilot](https://github.com/astroneer-cluster/astro-router/issues/18), the installer sets the same UDP port on the public endpoint, origin Service, relay listener, game Service, Pod and advertised address. Verify a nondefault port through the relay and the legacy default on a second world. Keep the two listeners unique.
+
+Use a connected backend socket per client IP and port on each listener so responses reach only the originating client. Limit each relay to 1024 live flows, 128 per listener, and 32 per source IP on each listener. Expire a flow after 60 seconds without client traffic and cap its outstanding client queue at four datagrams. Bound each new backend DNS lookup to one second. Drop traffic when a flow is unavailable or full. The relay uses no Kubernetes credentials and forwards startup traffic as soon as the assigned Service has a working Pod endpoint. It does not consult world readiness or synthesize a response.
 
 Keep static Service identities stable while forwarding. When changing a static reservation or replacing its Service, drain the old relay assignment before moving its address or listener to another server. Verify two isolated backend round trips with the same client under both address layouts before deployment. Verify the launcher, PlayFab registration and Steam client joins separately.
 
