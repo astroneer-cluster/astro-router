@@ -1,18 +1,21 @@
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 
+pub mod registry;
+
 const MAX_SAMPLE_AGE_MS: u64 = 30_000;
 
-pub struct GameInstance<'a> {
-    server_id: &'a str,
-    pod_uid: &'a str,
+#[derive(PartialEq, Eq)]
+pub struct GameInstance {
+    server_id: String,
+    pod_uid: String,
     game_started_at: DateTime<FixedOffset>,
 }
 
-impl<'a> GameInstance<'a> {
+impl GameInstance {
     pub fn new(
-        server_id: &'a str,
-        pod_uid: &'a str,
+        server_id: &str,
+        pod_uid: &str,
         game_started_at: &str,
     ) -> Result<Self, &'static str> {
         if !valid_server_id(server_id) {
@@ -24,14 +27,14 @@ impl<'a> GameInstance<'a> {
         let game_started_at =
             DateTime::parse_from_rfc3339(game_started_at).map_err(|_| "invalid game start time")?;
         Ok(Self {
-            server_id,
-            pod_uid,
+            server_id: server_id.to_owned(),
+            pod_uid: pod_uid.to_owned(),
             game_started_at,
         })
     }
 
     pub fn server_id(&self) -> &str {
-        self.server_id
+        &self.server_id
     }
 }
 
@@ -68,19 +71,54 @@ struct World {
     name: Option<String>,
 }
 
+#[derive(PartialEq, Eq)]
+pub enum Observation {
+    Mismatch,
+    Waiting,
+    Stale,
+    Loading,
+    Unhealthy,
+    Ready,
+}
+
 impl CheckerStatus {
-    pub fn ready_for(&self, game: &GameInstance<'_>) -> bool {
-        self.server_id == game.server_id
-            && self.pod_uid == game.pod_uid
-            && self.local.state == "ready"
-            && self.local.udp_bound
-            && self.local.rcon_responded
-            && self.local.is_current(game.game_started_at)
-            && self
-                .world
-                .as_ref()
-                .and_then(|w| w.name.as_ref())
-                .is_some_and(|name| !name.trim().is_empty())
+    pub fn ready_for(&self, game: &GameInstance) -> bool {
+        self.observation(game) == Observation::Ready
+    }
+
+    pub fn checked_at(&self) -> Option<String> {
+        self.local
+            .checked_at
+            .as_ref()
+            .filter(|time| DateTime::parse_from_rfc3339(time).is_ok())
+            .cloned()
+    }
+
+    pub fn observation(&self, game: &GameInstance) -> Observation {
+        if self.server_id != game.server_id || self.pod_uid != game.pod_uid {
+            return Observation::Mismatch;
+        }
+        if self.local.checked_at.is_none() {
+            return Observation::Waiting;
+        }
+        if !self.local.is_current(game.game_started_at) {
+            return Observation::Stale;
+        }
+        if self.local.state == "starting" {
+            return Observation::Loading;
+        }
+        if self.local.state != "ready" || !self.local.udp_bound || !self.local.rcon_responded {
+            return Observation::Unhealthy;
+        }
+        if self
+            .world
+            .as_ref()
+            .and_then(|w| w.name.as_ref())
+            .is_none_or(|name| name.trim().is_empty())
+        {
+            return Observation::Loading;
+        }
+        Observation::Ready
     }
 }
 

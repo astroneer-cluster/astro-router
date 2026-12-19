@@ -1,12 +1,15 @@
 mod adapters;
+mod application;
 mod domain;
 
 use std::{env, process::ExitCode};
 
 use adapters::CheckerClient;
+use application::Health;
 use domain::GameInstance;
 
 const USAGE: &str = "Usage: astro-router [--help]
+       astro-router control
        astro-router check-readiness <server-id> <pod-uid> <game-started-at>";
 
 #[tokio::main(flavor = "current_thread")]
@@ -15,6 +18,10 @@ async fn main() -> ExitCode {
     match args.as_slice() {
         [] => help(),
         [flag] if flag == "--help" => help(),
+        [command] if command == "control" => match adapters::control::run().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => config_error(&error),
+        },
         [command, server, pod, start] if command == "check-readiness" => {
             let game = match GameInstance::new(
                 server.to_str().unwrap_or_default(),
@@ -30,7 +37,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn check_readiness(game: &GameInstance<'_>) -> ExitCode {
+async fn check_readiness(game: &GameInstance) -> ExitCode {
     let checker = match CheckerClient::from_env() {
         Ok(checker) => checker,
         Err(error) => return config_error(&error),
@@ -58,7 +65,7 @@ fn config_error(message: &str) -> ExitCode {
 
 fn help() -> ExitCode {
     println!(
-        "{USAGE}\n\nUse the game container's RFC 3339 start time. See docs/SPEC.md for TLS configuration and planned control and relay modes."
+        "{USAGE}\n\nUse the game container's RFC 3339 start time. See docs/SPEC.md for control and TLS configuration."
     );
     ExitCode::SUCCESS
 }

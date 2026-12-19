@@ -9,6 +9,42 @@
 
 ## Control contract
 
+### Registered status
+
+Run `astro-router control` to expose `GET /servers/{id}` on `https://astro-router-control.astro-router.svc:8443`. Bind to the socket address in `ROUTER_CONTROL_LISTEN`. Read the PEM certificate chain, private key and dedicated client CA from `ROUTER_CONTROL_TLS_CERT_FILE`, `ROUTER_CONTROL_TLS_KEY_FILE` and `ROUTER_CONTROL_CLIENT_CA_FILE`. Only issue client certificates from this CA to `astro-api` for control. Require a valid certificate at the TLS handshake. Keep checker health and management trust separate. The API verifies the control Service DNS name and enforces its own per-user permissions. The controller accepts a single server lookup. Collection queries are deferred until a caller needs them.
+
+Load the immutable registry from the JSON file named by `ROUTER_REGISTRY_FILE` at startup. For example:
+
+```json
+{
+  "servers": [
+    {"server_id":"factory","policy":"on_demand","endpoint":"192.0.2.1:8777","listener_port":18777},
+    {"server_id":"second","policy":"always_on","endpoint":"192.0.2.2:8777","listener_port":18778}
+  ]
+}
+```
+
+IDs contain 1–40 lowercase ASCII letters, digits or internal hyphens, start with a letter and exclude `servers`. Reject duplicate IDs, IPv4 endpoint and port pairs, or relay listener ports. Reject zero ports and unexpected fields. Resolve all Kubernetes resources in `astro-servers` by the registered ID. Grant the controller ServiceAccount `get` on the named StatefulSets and Pods. Use the projected Kubernetes CA and rotating token to contact `kubernetes.default.svc`.
+
+The response to a successful lookup is a JSON object with `Cache-Control: no-store`. For example:
+
+```json
+{"server_id":"factory","policy":"on_demand","desired_state":"running","observed_state":"ready","reason":"ready","checked_at":"2026-12-19T00:00:03Z"}
+```
+
+Project `desired_state` from the StatefulSet's requested replicas. Zero means `stopped`, one means `running`. Verify the Pod `{id}-0` belongs to that StatefulSet. Read the `game` container's running start time, check its authenticated checker, then reread the workload before accepting the sample. A replacement Pod or a restarted container invalidates the observation. Return `checked_at` from a matching checker observation as an RFC 3339 timestamp or `null` if unavailable. A checker failure is observable in the HTTP 200 result. Return 404 for an unknown registration and 503 if the Kubernetes workload cannot be read or trusted.
+
+| Observed state | Reason |
+| --- | --- |
+| `stopped` | `scaled_down` when the desired replica count is zero and the Pod is absent |
+| `stopping` | `terminating` when scaled down with a remaining Pod |
+| `starting` | `waiting_for_game`, `instance_changed`, `waiting_for_sample` or `world_loading` |
+| `unknown` | `checker_unavailable`, `checker_mismatch` or `stale_sample` |
+| `degraded` | `unhealthy` when the latest observation fails a local readiness check |
+| `ready` | `ready` only after the current instance passes all checker readiness criteria |
+
+### Lifecycle operations
+
 - Use `GET /servers/{id}`, `POST /servers/{id}/start`, `POST /servers/{id}/stop`, and `GET /operations/{id}` as the initial internal control API routes.
 - Persist each server's desired state and operator intent to stop it or put it in maintenance. Return an operation ID for a new start request, coalesce matching transitions, and return a conflict when the opposite transition is in progress.
 - Move from `starting` to `ready` after confirming a fresh check for the current Pod, the game UDP binding, an RCON response, and an active world. Distinguish failures that affect only the checker from game Pod failures.
