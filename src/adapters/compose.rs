@@ -129,10 +129,8 @@ impl Project {
         Ok(directory)
     }
 
-    fn command(&self, action: Option<Action>) -> Result<Vec<u8>, &'static str> {
-        let mut command = Command::new("/usr/bin/timeout");
-        let deadline = if action.is_some() { "300s" } else { "10s" };
-        command
+    fn command(&self, args: &[&str], deadline: &str) -> Result<Vec<u8>, &'static str> {
+        let output = Command::new("/usr/bin/timeout")
             .env_clear()
             .env(
                 "PATH",
@@ -153,14 +151,8 @@ impl Project {
             .arg("--file")
             .arg(self.directory.join("compose.yml"))
             .arg("--file")
-            .arg(self.directory.join("compose.checker.yml"));
-        match action {
-            None => command.args(["ps", "--all", "--format", PS_FORMAT]),
-            Some(Action::Start) => command.arg("start"),
-            Some(Action::Stop) => command.arg("stop"),
-        };
-        let output = command
-            .args(["astroneer", "checker"])
+            .arg(self.directory.join("compose.checker.yml"))
+            .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -172,8 +164,20 @@ impl Project {
         }
     }
 
+    fn verify_services(&self) -> Result<(), &'static str> {
+        // Compose expands dependencies even when start names specific services.
+        let output = self.command(&["--profile", "*", "config", "--services"], "10s")?;
+        let text = std::str::from_utf8(&output).map_err(|_| "invalid Compose service list")?;
+        let mut services: Vec<_> = text.lines().collect();
+        services.sort_unstable();
+        if services != ["astroneer", "checker"] {
+            return Err("expected only astroneer and checker services");
+        }
+        Ok(())
+    }
+
     fn inspect(&self) -> Result<Runtime<'_>, &'static str> {
-        let rows = self.command(None)?;
+        let rows = self.command(&["ps", "--all", "--format", PS_FORMAT], "10s")?;
         let mut game = None;
         let mut checker = None;
         for row in serde_json::Deserializer::from_slice(&rows).into_iter::<Container>() {
@@ -211,12 +215,17 @@ pub fn run(id: &str, verb: &str) -> Result<String, &'static str> {
         serde_json::from_slice(&bytes).map_err(|_| "invalid Compose registry")?;
     let project = registry.select(id)?;
     let _lock = project.lock()?;
+    project.verify_services()?;
     let mut runtime = project.inspect()?;
     if let Some(target) = action
         && !runtime.reached(target)
     {
         runtime.check_transition(target)?;
-        project.command(action)?;
+        let command = match target {
+            Action::Start => "start",
+            Action::Stop => "stop",
+        };
+        project.command(&[command, "astroneer", "checker"], "300s")?;
         runtime = project.inspect()?;
         if !runtime.reached(target) {
             return Err("Compose transition still pending");

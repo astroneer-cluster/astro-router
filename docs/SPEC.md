@@ -87,7 +87,7 @@ The Lease coordinates cooperating controllers. Kubernetes evaluates each write i
 
 ## Local Compose runtime
 
-On a Linux Docker host, run `astro-router compose-runtime <server-id> <status|start|stop>` to operate an already installed project. The local operator needs the Docker CLI, Compose plugin, access to `/var/run/docker.sock` and GNU `/usr/bin/timeout`. Keep these privileges confined to the host adapter. Set `ROUTER_COMPOSE_REGISTRY_FILE` to an operator-owned JSON file like this one.
+On a Linux Docker host, run `astro-router compose-runtime <server-id> <status|start|stop>` to operate an already installed project. The local operator needs the Docker CLI, a system-wide Compose plugin, access to `/var/run/docker.sock` and GNU `/usr/bin/timeout`. The adapter passes only `PATH` from its environment to Docker. Keep these privileges confined to the host adapter. Set `ROUTER_COMPOSE_REGISTRY_FILE` to an operator-owned JSON file like this one.
 
 ```json
 {"projects":[{"server_id":"factory","directory":"/srv/astroneer/factory"}]}
@@ -95,7 +95,7 @@ On a Linux Docker host, run `astro-router compose-runtime <server-id> <status|st
 
 Use the registered server ID as the Compose project name and the checker ID. Require unique server IDs and canonical absolute directories. The selected directory must contain regular `compose.yml` and `compose.checker.yml` files from a trusted installation. Install and update projects separately. Use a fixed argument list with the registered project, directory and both files. Refuse arbitrary command arguments, simultaneous mutations in one directory and foreign projects with the same name.
 
-Read `docker compose ps --all` before changing state. Require exactly one regular container per service, `astroneer` and `checker`, each with the registered project name and working directory. Return JSON with `server_id`, `astroneer` and `checker` Docker states. Running containers describe the runtime only. World readiness depends on the checker.
+Before changing state, resolve the full service list with `docker compose --profile '*' config --services`. Require exactly `astroneer` and `checker` because Compose can also start their dependencies. Inspect the entire project with `docker compose ps --all`. Require one regular container for each service, both with the registered project name and working directory. Reject extra containers, including orphans and one-off jobs. Return JSON with `server_id`, `astroneer` and `checker` Docker states. Running containers describe the runtime only. World readiness depends on the checker.
 
 Use Compose `start` to bring up both services and `stop` to shut them down with their configured grace periods. Skip mutations when the target already holds. Defer startup during Docker recovery. Report paused, dead, removing or ambiguous instances without mutating them. Allow ten seconds per inspection and five minutes per start or stop command, followed by a two-second kill grace period. Reinspect after a successful change and require both services running for start, or created/exited for stop. Return a nonzero exit on failure, timeout or a pending transition. After an ambiguous result, inspect again before retrying. Preserve the installed containers, port mappings and world mounts.
 

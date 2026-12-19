@@ -34,13 +34,24 @@ shift 9
 test "$1" = --file
 test "$2" = "$dir/compose.checker.yml"
 shift 2
+if [ "$1" = --profile ]; then
+    test "$2" = '*'
+    shift 2
+    test "$1" = config
+else
+    test "$1" != config
+fi
 echo "$1" >> "$dir/calls"
 case "$1" in
+  config)
+    test "$#" = 2
+    test "$2" = --services
+    cat "$dir/services"
+    ;;
   ps)
-    test "$#" = 6
+    test "$#" = 4
     test "$2" = --all
     test "$3" = --format
-    test "$5 $6" = "astroneer checker"
     cat "$dir/status"
     ;;
   start|stop)
@@ -54,6 +65,7 @@ esac
         )
         .unwrap();
         fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("services"), "checker\nastroneer\n").unwrap();
         for file in ["compose.yml", "compose.checker.yml"] {
             fs::write(root.join(file), "").unwrap();
         }
@@ -119,7 +131,10 @@ fn scopes_both_services_rechecks_state_and_skips_repeated_mutations() {
         assert_eq!(status["astroneer"], expected);
         assert_eq!(status["checker"], expected);
     }
-    assert_eq!(setup.calls(), "ps\nstart\nps\nps\nps\nstop\nps\nps\n");
+    assert_eq!(
+        setup.calls(),
+        "config\nps\nstart\nps\nconfig\nps\nconfig\nps\nstop\nps\nconfig\nps\n"
+    );
 }
 
 #[test]
@@ -133,7 +148,7 @@ fn reports_checker_outage_and_defers_to_docker_recovery() {
     assert_eq!(status["astroneer"], "running");
     setup.states("status", "restarting", "exited");
     assert!(!setup.run("factory", "start").status.success());
-    assert_eq!(setup.calls(), "ps\nps\n");
+    assert_eq!(setup.calls(), "config\nps\nconfig\nps\n");
 }
 
 #[test]
@@ -180,13 +195,33 @@ fn refuses_foreign_missing_duplicate_and_unsafe_containers() {
         valid.replace("False", "True"),
         checker.to_owned(),
         format!("{valid}{checker}"),
+        format!("{valid}{}", checker.replace("checker", "orphan")),
         valid.replace("created", "paused"),
         valid.replace("created", "unknown"),
     ] {
         fs::write(&status, invalid).unwrap();
         assert!(!setup.run("factory", "start").status.success());
     }
-    assert!(setup.calls().lines().all(|verb| verb == "ps"));
+    assert!(
+        setup
+            .calls()
+            .lines()
+            .all(|verb| matches!(verb, "config" | "ps"))
+    );
+}
+
+#[test]
+fn rejects_dependencies_and_incomplete_service_sets_before_mutation() {
+    let setup = Fixture::new();
+    for services in [
+        "astroneer\nchecker\nsidecar\n",
+        "astroneer\n",
+        "astroneer\nchecker\nchecker\n",
+    ] {
+        fs::write(setup.0.join("services"), services).unwrap();
+        assert!(!setup.run("factory", "start").status.success());
+    }
+    assert_eq!(setup.calls(), "config\nconfig\nconfig\n");
 }
 
 #[test]
@@ -194,7 +229,7 @@ fn pending_transition_and_timeout_never_report_success() {
     let setup = Fixture::new();
     setup.states("start", "running", "restarting");
     assert!(!setup.run("factory", "start").status.success());
-    assert_eq!(setup.calls(), "ps\nstart\nps\n");
+    assert_eq!(setup.calls(), "config\nps\nstart\nps\n");
     fs::write(
         setup.0.join("docker"),
         "#!/bin/sh\necho sensitive-error >&2\nexit 124\n",
