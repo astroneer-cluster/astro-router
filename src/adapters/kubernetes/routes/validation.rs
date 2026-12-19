@@ -123,9 +123,14 @@ impl Objects {
         )?;
         self.validate_game(id, uid, &route)?;
         let origin_uid = identify(&mut versions, &self.origin, "v1", "Service", ROUTER, origin)?;
-        self.validate_origin(port, route.listener_port)?;
-        let relay_pod_uids =
-            self.eligible_relays(&mut versions, origin, origin_uid, route.listener_port)?;
+        let port_name = self.origin_port_name(port, route.listener_port)?;
+        let relay_pod_uids = self.eligible_relays(
+            &mut versions,
+            origin,
+            origin_uid,
+            port_name,
+            route.listener_port,
+        )?;
         Ok(Observation {
             server_id: id.into(),
             route_revision: revision.into(),
@@ -205,21 +210,22 @@ impl Objects {
         Ok(())
     }
 
-    fn validate_origin(&self, port: u16, listener: u16) -> Result<(), &'static str> {
+    fn origin_port_name(&self, port: u16, listener: u16) -> Result<&str, &'static str> {
         let selector = json!({"app.kubernetes.io/name":"astro-router-relay"});
         let ports = private_service(&self.origin, &selector)?;
         let mut matching = ports
             .iter()
             .filter(|p| p["port"] == port && p["protocol"] == "UDP");
         let mapping = matching.next().ok_or(INVALID_SERVICE)?;
+        let name = nonempty(&mapping["name"]).ok_or(INVALID_SERVICE)?;
         if matching.next().is_some()
             || self.origin["spec"]["publishNotReadyAddresses"] == true
-            || mapping["name"] != "game"
+            || named(ports, name).is_none()
             || mapping["targetPort"] != listener
         {
             return Err(INVALID_SERVICE);
         }
-        Ok(())
+        Ok(name)
     }
 
     fn eligible_relays(
@@ -227,6 +233,7 @@ impl Objects {
         versions: &mut Versions,
         service: &str,
         uid: &str,
+        port_name: &str,
         listener: u16,
     ) -> Result<BTreeSet<String>, &'static str> {
         let list = &self.slices;
@@ -247,7 +254,7 @@ impl Objects {
             let owner = named(owners, service).ok_or(INVALID_SLICE)?;
             let port = slice["ports"]
                 .as_array()
-                .and_then(|ports| named(ports, "game"))
+                .and_then(|ports| named(ports, port_name))
                 .ok_or(INVALID_SLICE)?;
             if meta["labels"]["kubernetes.io/service-name"] != service
                 || meta["labels"]["endpointslice.kubernetes.io/managed-by"]
