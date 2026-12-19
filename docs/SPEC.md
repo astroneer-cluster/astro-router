@@ -6,6 +6,7 @@
 | --- | --- |
 | `control` | Accepts internal start and stop requests from `astro-api` and scales the Kubernetes StatefulSet for the registered `server_id` between `0` and `1`. The active leader also validates dynamic registry entries and distributes routes. |
 | `relay` | Receives datagrams on a listener socket mapped to the assigned UDP endpoint and forwards them to the assigned game Service. Receives dynamic routes from `control` with no Kubernetes write permissions. |
+| `check-route` | Verifies a registration-owned slot offline against the static registry and the expected route revision. |
 
 ## Control contract
 
@@ -129,14 +130,35 @@ Use a connected backend socket per client IP and port on each listener so respon
 
 Keep static Service identities stable while forwarding. When changing a static reservation or replacing its Service, drain the old relay assignment before moving its address or listener to another server. Verify two isolated backend round trips with the same client under both address layouts before deployment. Verify the launcher, PlayFab registration and Steam client joins separately.
 
+### Offline reservation check
+
+Before migrating an inventory or enabling a new ingress profile, run the following check with the registration name, Kubernetes UID and expected `status.routeRevision`. Supply the decoded `reservations.json` value of the reservations ConfigMap. Use the same static registry as the running relay.
+
+```sh
+ROUTER_REGISTRY_FILE=tests/fixtures/registry.json \
+ROUTER_RESERVATIONS_FILE=tests/fixtures/reservations-v2.json \
+astro-router check-route contract-test 84c0d959-a65d-40cd-bbc1-947991ebc532 \
+  sha256:58996174fa49988129b2eea84abb7183d2a5d6d31a5da8612d04ed2473145c8a
+```
+
+This first [router #7](https://github.com/astroneer-cluster/astro-router/issues/7) increment checks the entire inventory offline. It returns exit code 2 for invalid inputs, conflicting legacy bindings, an absent registration or a stale revision. On success it prints the candidate slot, public endpoint, listener, derived game Service destination and Pod port as JSON. It reads no credentials, contacts no workloads and changes no sockets, resources or route status. Live validation and relay acknowledgements remain prerequisites for `installed`.
+
+Use the [shared reservations contract](https://github.com/astroneer-cluster/astroneeer-cluster/issues/25), [Playit port rule](https://github.com/astroneer-cluster/astroneeer-cluster/issues/28) and synthetic inventories in `tests/fixtures/`. Require a one-to-one match between static servers and legacy slots on ID, endpoint, listener and game Service port. Legacy direct game Services use port 8777. Validate all slots including free ones. Reject unknown versions, unknown fields, nulls, invalid identifiers, zero ports and duplicate slots, owners, UIDs, public tuples or listeners.
+
+* Version 1 keeps its unique IPv4 addresses, public and Pod UDP 8777 and original revision. Infrastructure maps each slot ID to its approved ingress Service.
+* Version 2 uses `ingress` of `direct` or `playit` and a unique `originService` and `originServicePort` pair in `astro-router`. Use a lowercase DNS label starting with a letter for the origin Service. Reject unspecified, multicast and broadcast IPv4 addresses. Require `advertisedIpv4` and `advertisedPort` to match the public tuple and `gamePodPort` to equal its port. Direct uses public UDP 8777 and omits `tunnelId`. A shared public IPv4 is valid only with distinct ports.
+* Playit requires a unique canonical non-nil lowercase tunnel UUID. Each Playit slot, including a legacy or unassigned slot, uses exactly the same UDP port for `port`, `originServicePort`, `listenerPort`, `gameServicePort`, `gamePodPort` and `advertisedPort`.
+
+Compute `sha256:` followed by the lowercase SHA-256 hex digest of the UTF-8 fields joined by LF without a trailing LF. Use canonical decimal ports. The version 1 fields are `v1, uid, serverId, id, ipv4, port, listenerPort, gameServicePort, advertisedIpv4`. Version 2 uses `v2, uid, serverId, id, ingress, tunnelId, originService, originServicePort, ipv4, port, listenerPort, gameServicePort, gamePodPort, advertisedIpv4, advertisedPort`. Keep the empty line for the omitted direct tunnel ID.
+
 ## Dynamically provisioned servers
 
 `astro-api` creates the game resources in `astro-servers` and initially sets the StatefulSet to zero replicas. The controller has read access to the namespaced `AstroneerServer` registry, the `astro-route-reservations` ConfigMap, and the workload, PVC, and Service metadata it validates. It retains ownership of the `statefulsets/scale` writes. See the [dynamic server provisioning contract](../../astroneeer-cluster/docs/SPEC.md#dynamic-server-provisioning).
 
-1. Reconcile entries after `astro-api` reports `resourcesPrepared` for the current registry revision. Verify the registry UID owns the slot in the reservation record. Check that the configured ingress IPv4 maps from `8777/UDP` to the reserved relay listener port. Validate the expected StatefulSet and Services in `astro-servers` and confirm the game Service selects only this server. Resolve the game and checker destinations from their approved Service names and ports. Reject arbitrary destination URLs, duplicate server IDs, duplicate public endpoints, and duplicate listener ports. Include existing static assignments when checking for conflicts.
+1. Reconcile entries after `astro-api` reports `resourcesPrepared` for the current registry revision. Verify the registry UID owns the slot in the reservation record. Check the approved ingress Service and its mapping to the reserved listener. Validate the expected StatefulSet and Services in `astro-servers` and confirm the game Service selects only this server. Resolve the game and checker destinations from their approved Service names and ports. Reject arbitrary destination URLs, duplicate server IDs, duplicate public endpoints, and duplicate listener ports. Include existing static assignments when checking for conflicts.
 2. Install the route before the initial start. Expose `route.state` as `pending`, `installed`, or `rejected` through the existing `GET /servers/{id}` endpoint. Return the applied `route.revision` with `installed` only when at least one relay serves the slot and every relay eligible to receive traffic for the slot has acknowledged that revision. `installed` confirms relay configuration and does not certify an external connection.
 3. Accept the initial `POST /servers/{id}/start` from authenticated `astro-api` with `route_revision` in the JSON body. Require that it match the installed revision. Deduplicate by server, caller, operation type, and the stable `Idempotency-Key` sent by `astro-api`. Persist the lifecycle operation so retries after controller failover return the existing operation ID. Check that any existing PVC has the current registration UID before scaling to one replica. Use `GET /operations/{id}` to report the result. A successful result requires a matching server ID and a fresh checker result for the current game Pod with `local.state=ready`, `local.udp_bound=true`, `local.rcon_responded=true`, and a nonempty `world.name`. Keep external join verification separate.
-4. Forward startup UDP to the assigned game Service once its Pod endpoint appears so the launcher can complete its network checks before local readiness. Configure `publishNotReadyAddresses: true` on that game Service and keep the checker health endpoint reachable internally during startup. Keep the game target port at `8777/UDP`. During startup, forward without synthesizing a game response and drop traffic when the assigned backend is missing. [Kubernetes EndpointSlice conditions](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/#conditions)
+4. Forward startup UDP to the assigned game Service once its Pod endpoint appears so the launcher can complete its network checks before local readiness. Configure `publishNotReadyAddresses: true` on that game Service and keep the checker health endpoint reachable internally during startup. Verify the named game target resolves to the reserved Pod UDP port. During startup, forward without synthesizing a game response and drop traffic when the assigned backend is missing. [Kubernetes EndpointSlice conditions](https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/#conditions)
 
 ### Relay route delivery
 

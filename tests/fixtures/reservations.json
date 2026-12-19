@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "slots": [
+    {
+      "id": "slot-01",
+      "ipv4": "192.0.2.1",
+      "port": 8777,
+      "listenerPort": 18777,
+      "gameServicePort": 8777,
+      "advertisedIpv4": "192.0.2.1",
+      "owner": {"kind": "legacy", "serverId": "factory"}
+    },
+    {
+      "id": "slot-02",
+      "ipv4": "192.0.2.2",
+      "port": 8777,
+      "listenerPort": 18778,
+      "gameServicePort": 8777,
+      "advertisedIpv4": "192.0.2.2",
+      "owner": {"kind": "legacy", "serverId": "second"}
+    },
+    {
+      "id": "slot-03",
+      "ipv4": "192.0.2.3",
+      "port": 8777,
+      "listenerPort": 18779,
+      "gameServicePort": 8778,
+      "advertisedIpv4": "192.0.2.3",
+      "owner": {
+        "kind": "registration",
+        "serverId": "contract-test",
+        "uid": "84c0d959-a65d-40cd-bbc1-947991ebc532"
+      }
+    },
+    {
+      "id": "slot-04",
+      "ipv4": "192.0.2.4",
+      "port": 8777,
+      "listenerPort": 18780,
+      "gameServicePort": 8777,
+      "advertisedIpv4": "192.0.2.4"
+    }
+  ]
+}

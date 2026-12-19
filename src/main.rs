@@ -11,6 +11,7 @@ use domain::GameInstance;
 const USAGE: &str = "Usage: astro-router [--help]
        astro-router control
        astro-router relay
+       astro-router check-route <server-id> <registration-uid> <route-revision>
        astro-router compose-runtime <server-id> <status|start|stop>
        astro-router check-readiness <server-id> <pod-uid> <game-started-at>";
 
@@ -41,6 +42,20 @@ async fn main() -> ExitCode {
                     eprintln!("astro-router: {error}");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        [command, server, uid, revision] if command == "check-route" => {
+            let (Some(id), Some(uid), Some(revision)) =
+                (server.to_str(), uid.to_str(), revision.to_str())
+            else {
+                return config_error(USAGE);
+            };
+            match adapters::check_route(id, uid, revision) {
+                Ok(candidate) => {
+                    println!("{candidate}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => config_error(&error),
             }
         }
         [command, server, pod, start] if command == "check-readiness" => {

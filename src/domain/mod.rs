@@ -4,6 +4,7 @@ use serde::Deserialize;
 pub mod election;
 pub mod lifecycle;
 pub mod registry;
+pub mod reservations;
 
 const MAX_SAMPLE_AGE_MS: u64 = 30_000;
 

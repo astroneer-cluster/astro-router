@@ -1,0 +1,72 @@
+{
+  "version": 2,
+  "slots": [
+    {
+      "id": "slot-01",
+      "ipv4": "192.0.2.1",
+      "port": 8777,
+      "listenerPort": 18777,
+      "gameServicePort": 8777,
+      "advertisedIpv4": "192.0.2.1",
+      "owner": {
+        "kind": "legacy",
+        "serverId": "factory"
+      },
+      "ingress": "direct",
+      "originService": "factory-relay",
+      "originServicePort": 8777,
+      "gamePodPort": 8777,
+      "advertisedPort": 8777
+    },
+    {
+      "id": "slot-02",
+      "ipv4": "192.0.2.2",
+      "port": 8777,
+      "listenerPort": 18778,
+      "gameServicePort": 8777,
+      "advertisedIpv4": "192.0.2.2",
+      "owner": {
+        "kind": "legacy",
+        "serverId": "second"
+      },
+      "ingress": "direct",
+      "originService": "second-relay",
+      "originServicePort": 8777,
+      "gamePodPort": 8777,
+      "advertisedPort": 8777
+    },
+    {
+      "id": "slot-03",
+      "ipv4": "192.0.2.3",
+      "port": 35769,
+      "listenerPort": 35769,
+      "gameServicePort": 35769,
+      "advertisedIpv4": "192.0.2.3",
+      "owner": {
+        "kind": "registration",
+        "serverId": "contract-test",
+        "uid": "84c0d959-a65d-40cd-bbc1-947991ebc532"
+      },
+      "ingress": "playit",
+      "tunnelId": "3b297abd-cf0a-4321-8123-000000000003",
+      "originService": "slot-03-relay",
+      "originServicePort": 35769,
+      "gamePodPort": 35769,
+      "advertisedPort": 35769
+    },
+    {
+      "id": "slot-04",
+      "ipv4": "192.0.2.3",
+      "port": 35770,
+      "listenerPort": 35770,
+      "gameServicePort": 35770,
+      "advertisedIpv4": "192.0.2.3",
+      "ingress": "playit",
+      "tunnelId": "3b297abd-cf0a-4321-8123-000000000004",
+      "originService": "slot-04-relay",
+      "originServicePort": 35770,
+      "gamePodPort": 35770,
+      "advertisedPort": 35770
+    }
+  ]
+}

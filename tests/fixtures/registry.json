@@ -1,0 +1,16 @@
+{
+  "servers": [
+    {
+      "server_id": "factory",
+      "policy": "on_demand",
+      "endpoint": "192.0.2.1:8777",
+      "listener_port": 18777
+    },
+    {
+      "server_id": "second",
+      "policy": "on_demand",
+      "endpoint": "192.0.2.2:8777",
+      "listener_port": 18778
+    }
+  ]
+}

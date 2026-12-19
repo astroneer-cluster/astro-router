@@ -9,10 +9,20 @@ use reqwest::{Certificate, Client, Identity, StatusCode, redirect::Policy};
 
 use crate::{
     application::Health,
-    domain::{CheckerStatus, GameInstance},
+    domain::{CheckerStatus, GameInstance, registry::Registry, reservations::Inventory},
 };
 
 const MAX_STATUS_BYTES: usize = 64 * 1024;
+
+pub fn check_route(server_id: &str, uid: &str, revision: &str) -> Result<String, String> {
+    let registry = credential("ROUTER_REGISTRY_FILE")?;
+    let registry =
+        Registry::parse(std::str::from_utf8(&registry).map_err(|_| "invalid registry encoding")?)?;
+    let reservations = credential("ROUTER_RESERVATIONS_FILE")?;
+    let inventory = Inventory::parse(&reservations, &registry)?;
+    let candidate = inventory.candidate(server_id, uid, revision)?;
+    serde_json::to_string(&candidate).map_err(|_| "cannot serialize route candidate".into())
+}
 
 pub struct CheckerClient {
     client: Client,
