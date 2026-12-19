@@ -14,6 +14,14 @@
 - Move from `starting` to `ready` after confirming a fresh check for the current Pod, the game UDP binding, an RCON response, and an active world. Distinguish failures that affect only the checker from game Pod failures.
 - Default to graceful shutdown. Verify that the existing world shuts down cleanly and its PVC is preserved. If a failed node may still be writing to the existing volume, verify that those writes are fenced before attaching the volume to a new Pod.
 
+## Checker readiness
+
+The controller reads `GET https://{server_id}-checker.astro-servers.svc:8443/status` for the selected server. Use the platform-approved server ID, verify the checker CA and service hostname, and present a router health client certificate. Limit the call to three seconds and accept an HTTP 200 JSON response of at most 64 KiB. Use the cluster checker CA for trust and connect directly to the registered Service without redirects.
+
+A startup candidate must match the expected server ID and the UID of its current Pod. Require an RFC 3339 `local.probe_started_at` strictly after the game container's current `state.running.startedAt` and at or before `local.checked_at`. Accept `local.sample_age_ms` up to 30000. Also require `local.state=ready`, `local.udp_bound=true`, `local.rcon_responded=true`, and a nonblank `world.name`. Missing or invalid observations, transport failures, and stale samples keep startup unconfirmed. Before committing the transition, the controller checks that the current Pod UID and game container start time still match those used for the request.
+
+The first increment exposes this check through `astro-router check-readiness <server-id> <pod-uid> <game-started-at>`. The caller supplies values from the current Pod. The command exits successfully only when the returned observation qualifies. Configure it with `ROUTER_CHECKER_SERVER_CA_FILE`, `ROUTER_CHECKER_CLIENT_CERT_FILE`, and `ROUTER_CHECKER_CLIENT_KEY_FILE`. The controller's Kubernetes reconciliation will reuse the same check.
+
 ## UDP contract
 
 The routing table uses the external `IP:port` or the unique relay listener port that the load balancer maps it to. Two DNS names pointing to the same IP and `8777/UDP` are indistinguishable to the router. With different destination IPs, both servers can use public `8777/UDP` and map it to different internal Service ports. Forward client datagrams unchanged and apply per-server and per-client flow tracking and idle limits.
@@ -38,4 +46,4 @@ Apply complete valid snapshots atomically. Bind the relay's readiness to install
 
 ## Source boundaries and verification
 
-The planned `domain` handles state transitions and route validation, `application` holds start, stop, and reconciliation use cases, and `adapters` implements Kubernetes and checker clients and UDP forwarding. The current crate provides only a CLI entry point. Test state transitions, idempotency, StatefulSet permissions, and port preservation on the UDP round trip. For dynamic routes, include concurrent registrations, stale relay acknowledgements, controller leader changes, and launcher UDP probes before checker readiness. Confirm that an invalid reservation or missing backend cannot send a datagram to another world.
+The planned `domain` handles state transitions and route validation, `application` holds start, stop, and reconciliation use cases, and `adapters` implements Kubernetes and checker clients and UDP forwarding. Verify the readiness check against matching, stale, incomplete, and replaced game instances. Test state transitions, idempotency, StatefulSet permissions, and port preservation on the UDP round trip. For dynamic routes, include concurrent registrations, stale relay acknowledgements, controller leader changes, and launcher UDP probes before checker readiness. Confirm that an invalid reservation or missing backend cannot send a datagram to another world.

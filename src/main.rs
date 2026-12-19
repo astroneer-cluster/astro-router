@@ -1,20 +1,64 @@
-use std::{env, ffi::OsStr, process::ExitCode};
+mod adapters;
+mod domain;
 
-fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
-    match (args.next().as_deref(), args.next()) {
-        (None, None) => help(),
-        (Some(flag), None) if flag == OsStr::new("--help") => help(),
-        _ => {
-            eprintln!("astro-router: control and relay modes are planned in docs/SPEC.md");
+use std::{env, process::ExitCode};
+
+use adapters::CheckerClient;
+use domain::GameInstance;
+
+const USAGE: &str = "Usage: astro-router [--help]
+       astro-router check-readiness <server-id> <pod-uid> <game-started-at>";
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => help(),
+        [flag] if flag == "--help" => help(),
+        [command, server, pod, start] if command == "check-readiness" => {
+            let game = match GameInstance::new(
+                server.to_str().unwrap_or_default(),
+                pod.to_str().unwrap_or_default(),
+                start.to_str().unwrap_or_default(),
+            ) {
+                Ok(game) => game,
+                Err(error) => return config_error(error),
+            };
+            check_readiness(&game).await
+        }
+        _ => config_error(USAGE),
+    }
+}
+
+async fn check_readiness(game: &GameInstance<'_>) -> ExitCode {
+    let checker = match CheckerClient::from_env() {
+        Ok(checker) => checker,
+        Err(error) => return config_error(&error),
+    };
+    match checker.status(game).await {
+        Ok(status) if status.ready_for(game) => {
+            println!("ready");
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            println!("not ready");
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("astro-router: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
+fn config_error(message: &str) -> ExitCode {
+    eprintln!("astro-router: {message}");
+    ExitCode::from(2)
+}
+
 fn help() -> ExitCode {
     println!(
-        "Usage: astro-router [--help]\n\nRouter scaffold. See docs/SPEC.md for control and relay."
+        "{USAGE}\n\nUse the game container's RFC 3339 start time. See docs/SPEC.md for TLS configuration and planned control and relay modes."
     );
     ExitCode::SUCCESS
 }

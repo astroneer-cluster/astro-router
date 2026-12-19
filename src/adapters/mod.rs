@@ -1,0 +1,71 @@
+use std::{env, fs, time::Duration};
+
+use reqwest::{Certificate, Client, Identity, StatusCode, redirect::Policy};
+
+use crate::domain::{CheckerStatus, GameInstance};
+
+const MAX_STATUS_BYTES: usize = 64 * 1024;
+
+pub struct CheckerClient {
+    client: Client,
+}
+
+impl CheckerClient {
+    pub fn from_env() -> Result<Self, String> {
+        let ca = credential("ROUTER_CHECKER_SERVER_CA_FILE")?;
+        let roots =
+            Certificate::from_pem_bundle(&ca).map_err(|_| "invalid checker CA certificate")?;
+        if roots.is_empty() {
+            return Err("missing checker CA certificate".into());
+        }
+        let mut pem = credential("ROUTER_CHECKER_CLIENT_CERT_FILE")?;
+        pem.push(b'\n');
+        pem.extend(credential("ROUTER_CHECKER_CLIENT_KEY_FILE")?);
+        let identity = Identity::from_pem(&pem)
+            .map_err(|_| "invalid router client certificate or private key")?;
+
+        let client = Client::builder()
+            .tls_certs_only(roots)
+            .identity(identity)
+            .https_only(true)
+            .no_proxy()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|_| "invalid checker TLS configuration")?;
+        Ok(Self { client })
+    }
+
+    pub async fn status(&self, game: &GameInstance<'_>) -> Result<CheckerStatus, &'static str> {
+        let url = format!(
+            "https://{}-checker.astro-servers.svc:8443/status",
+            game.server_id()
+        );
+        let mut response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|_| "checker request failed")?;
+        if response.status() != StatusCode::OK {
+            return Err("checker did not return HTTP 200");
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| "incomplete checker status")?
+        {
+            if chunk.len() > MAX_STATUS_BYTES - body.len() {
+                return Err("checker status exceeds the size limit");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body).map_err(|_| "invalid checker status")
+    }
+}
+
+fn credential(variable: &str) -> Result<Vec<u8>, String> {
+    let path = env::var_os(variable).ok_or_else(|| format!("{variable} is required"))?;
+    fs::read(path).map_err(|_| format!("cannot read {variable}"))
+}
