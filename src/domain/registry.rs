@@ -63,6 +63,10 @@ impl Registry {
     pub fn get(&self, id: &str) -> Option<&Server> {
         self.0.get(id)
     }
+
+    pub fn servers(&self) -> impl Iterator<Item = &Server> {
+        self.0.values()
+    }
 }
 
 #[cfg(test)]

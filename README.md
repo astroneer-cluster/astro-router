@@ -36,12 +36,18 @@ For `factory`, the CLI requests `https://factory-checker.astro-servers.svc:8443/
 | `1` | `not ready` means the observation failed a readiness check. Transport and response failures write a diagnostic to stderr instead. |
 | `2` | Check command arguments and TLS configuration. |
 
-## Planned lifecycle and relay operations
+## Enable single-controller lifecycle
+
+Use one controller replica with the `Recreate` deployment strategy. Precreate a dedicated state ConfigMap for every registration, grant only named ConfigMap reads and updates in `astro-router`, and grant named `statefulsets/scale` updates in `astro-servers`. Set `ROUTER_LIFECYCLE_ENABLED=true` after [seeding the durable state](docs/SPEC.md#persistence-and-reconciliation). Preserve this state across controller upgrades.
+
+The authenticated API can submit an empty `POST /servers/factory/start` or `POST /servers/factory/stop`, then poll `GET /operations/{id}`. Use the [delegated headers and idempotency contract](docs/SPEC.md#lifecycle-operations). The controller rechecks the current Pod and the game checker before confirming startup. It scales down gracefully and waits for the game Pod to disappear before confirming a stop.
+
+## Runtime modes
 
 | Mode | Role |
 | --- | --- |
 | `control` | Accepts start and stop requests from `astro-api` and scales the registered server's StatefulSet between `0` and `1`. It uses a fresh `astro-checker` result to determine readiness and preserves the operator's stop intent and the existing world's PVC. |
-| `relay` | Forwards datagrams to the game Service registered for the destination IP and UDP port. Different destination IPs can use the same public `8777/UDP` port. |
+| `relay` (planned) | Forwards datagrams to the game Service registered for the destination IP and UDP port. Different destination IPs can use the same public `8777/UDP` port. |
 
 Kubernetes scaling permissions are granted to `control`. The `relay` mode is designed to manage listener ports assigned by the load balancer and per-client flows, and to reject duplicate registrations for the same listener endpoint.
 
