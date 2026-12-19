@@ -1,11 +1,13 @@
-use std::{convert::Infallible, env, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap, convert::Infallible, env, net::SocketAddr, sync::Arc, time::Duration,
+};
 
 use axum::{
     Json,
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use hyper::{Request, body::Incoming, server::conn::http1, service::service_fn};
+use hyper::{Request, body::Body, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use rustls::{
     RootCertStore, ServerConfig,
@@ -17,9 +19,15 @@ use tokio_rustls::TlsAcceptor;
 
 use super::{CheckerClient, credential, kubernetes::Kubernetes};
 use crate::{
-    application::{Health, Workloads, read_status},
+    application::{
+        Health,
+        lifecycle::{Lifecycle, Platform},
+        read_status,
+    },
     domain::registry::Registry,
 };
+
+mod operations;
 
 const MAX_CONNECTIONS: usize = 64;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -37,11 +45,17 @@ pub async fn run() -> Result<(), String> {
         &credential("ROUTER_CONTROL_TLS_KEY_FILE")?,
         &credential("ROUTER_CONTROL_CLIENT_CA_FILE")?,
     )?;
-    let control = Control {
-        registry,
-        workloads: Kubernetes::in_cluster()?,
-        checker: CheckerClient::from_env()?,
+    let enabled = match env::var("ROUTER_LIFECYCLE_ENABLED").as_deref() {
+        Ok("true") => true,
+        Ok("false") | Err(env::VarError::NotPresent) => false,
+        _ => return Err("ROUTER_LIFECYCLE_ENABLED must be true or false".into()),
     };
+    let control = Control::new(
+        registry,
+        Kubernetes::in_cluster()?,
+        CheckerClient::from_env()?,
+        enabled,
+    );
     let listener = TcpListener::bind(address)
         .await
         .map_err(|e| format!("cannot bind control listener ({e})"))?;
@@ -81,10 +95,44 @@ struct Control<W, C> {
     registry: Registry,
     workloads: W,
     checker: C,
+    lifecycle: HashMap<String, Lifecycle>,
 }
 
-impl<W: Workloads, C: Health> Control<W, C> {
-    async fn handle(&self, req: Request<Incoming>) -> Response {
+impl<W: Platform, C: Health> Control<W, C> {
+    fn new(registry: Registry, workloads: W, checker: C, enabled: bool) -> Self {
+        let mut lifecycle = HashMap::new();
+        if enabled {
+            for server in registry.servers() {
+                lifecycle.insert(server.server_id.clone(), Lifecycle::default());
+            }
+        }
+        Self {
+            registry,
+            workloads,
+            checker,
+            lifecycle,
+        }
+    }
+
+    async fn handle(&self, req: Request<impl Body>) -> Response {
+        if !self.lifecycle.is_empty()
+            && (req.uri().path().starts_with("/operations/")
+                || req
+                    .uri()
+                    .path()
+                    .strip_prefix("/servers/")
+                    .is_some_and(|path| path.contains('/')))
+        {
+            let mut response = match self.operation(req).await {
+                Ok(response) => response,
+                Err(code) => code.into_response(),
+            };
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            );
+            return response;
+        }
         let Some(id) = req.uri().path().strip_prefix("/servers/") else {
             return StatusCode::NOT_FOUND.into_response();
         };
@@ -104,12 +152,37 @@ impl<W: Workloads, C: Health> Control<W, C> {
 async fn serve(
     listener: TcpListener,
     tls: TlsAcceptor,
-    control: Control<impl Workloads + 'static, impl Health + 'static>,
+    control: Control<impl Platform + 'static, impl Health + 'static>,
 ) -> std::io::Result<()> {
     let control = Arc::new(control);
+    let mut workers = JoinSet::new();
+    for id in control.lifecycle.keys() {
+        let app = control.clone();
+        let id = id.clone();
+        workers.spawn(async move {
+            let server = app
+                .registry
+                .get(&id)
+                .expect("worker has a registered server");
+            let worker = &app.lifecycle[&id];
+            loop {
+                if worker
+                    .reconcile(&app.workloads, server, &app.checker)
+                    .await
+                    .is_err()
+                {
+                    eprintln!("astro-router: could not reconcile {id}, will retry from Kubernetes");
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+    }
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
+            Some(_) = workers.join_next(), if !workers.is_empty() => {
+                return Err(std::io::Error::other("lifecycle worker stopped"));
+            }
             next = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                 let (socket, _) = match next {
                     Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted) => continue,
