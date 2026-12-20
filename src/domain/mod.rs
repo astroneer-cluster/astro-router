@@ -1,5 +1,5 @@
 use chrono::{DateTime, FixedOffset};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 pub mod delivery;
 pub mod election;
@@ -8,6 +8,13 @@ pub mod registry;
 pub mod reservations;
 
 const MAX_SAMPLE_AGE_MS: u64 = 30_000;
+
+// Optional fields may be omitted, but a present field must never be null.
+pub(crate) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
 
 #[derive(PartialEq, Eq)]
 pub struct GameInstance {

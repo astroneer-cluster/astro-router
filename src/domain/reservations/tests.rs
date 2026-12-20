@@ -19,6 +19,17 @@ fn changed(fixture: &str, index: usize, updates: Value) -> String {
 }
 
 #[test]
+fn direct_v1_and_playit_v2_discover_only_registration_owned_assignments() {
+    for source in [V1, V2] {
+        let inventory = parse(source).unwrap();
+        assert_eq!(
+            inventory.assignments().collect::<Vec<_>>(),
+            [("contract-test", "slot-03")]
+        );
+    }
+}
+
+#[test]
 fn rejects_invalid_or_conflicting_slots_even_when_unassigned() {
     for fixture in [V1, V2] {
         for changes in [
@@ -164,6 +175,11 @@ fn permits_reusing_an_origin_with_a_different_port_and_preserves_the_direct_empt
         slot[key] = json!(8777);
     }
     let inventory = parse(&inventory.to_string()).unwrap();
+    assert_eq!(
+        inventory.assignments().count(),
+        0,
+        "v2 direct stays offline"
+    );
     inventory
         .candidate(
             "contract-test",

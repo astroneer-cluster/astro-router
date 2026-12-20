@@ -30,6 +30,7 @@ fn fixture() -> (View, String) {
                 route_revision: binding.route_revision.clone(),
                 listener_port: 35769,
                 game_service_port: 35769,
+                direct_ipv4: None,
             },
             targets: Default::default(),
             resources: Default::default(),

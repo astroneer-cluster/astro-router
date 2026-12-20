@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::SocketAddrV4,
     time::Duration,
 };
 
@@ -25,6 +26,12 @@ struct Observation {
     server_id: String,
     route_revision: String,
     relay_pod_uids: BTreeSet<String>,
+    #[serde(skip)]
+    endpoint: SocketAddrV4,
+    #[serde(skip)]
+    listener_port: u16,
+    #[serde(skip)]
+    game_service_port: u16,
     #[serde(skip)]
     targets: BTreeSet<Relay>,
     #[serde(skip)]

@@ -197,6 +197,29 @@ fn owns_mount(pod: &Value, id: &str, uid: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replicated_or_shared_storage_never_authorizes_dynamic_scale() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/route-preflight.json"))
+                .unwrap();
+        let uid = fixture["registration"]["metadata"]["uid"].as_str().unwrap();
+        for (class, mode) in [
+            ("replicated-csi", "ReadWriteOnce"),
+            ("replicated-csi", "ReadWriteOncePod"),
+            ("local-path", "ReadWriteMany"),
+        ] {
+            let mut set = fixture["workload"].clone();
+            let spec = &mut set["spec"]["volumeClaimTemplates"][0]["spec"];
+            spec["storageClassName"] = json!(class);
+            spec["accessModes"] = json!([mode]);
+            assert!(matches!(
+                claim_identity("contract-test", uid, &set, None),
+                Err(StorageError::Conflict)
+            ));
+        }
+    }
+
     #[test]
     fn first_scale_allows_absent_claim_then_requires_current_retained_owned_claim_and_mount() {
         let fixture: Value =

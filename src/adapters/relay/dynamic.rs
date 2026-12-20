@@ -252,6 +252,7 @@ mod tests {
             route_revision: format!("sha256:{}", "a".repeat(64)),
             listener_port: port,
             game_service_port: port,
+            direct_ipv4: None,
         };
         let routes = vec![
             make("first", port),
