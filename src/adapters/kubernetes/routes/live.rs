@@ -3,6 +3,7 @@ use crate::{
     application::Unavailable,
     domain::{
         delivery::{Entry, Route},
+        lifecycle::provisioning::Binding,
         registry::{Policy, Server},
         reservations::Inventory,
     },
@@ -43,6 +44,10 @@ impl Approved {
 pub struct View {
     pub entry: Entry,
     pub server: Server,
+    pub slot: String,
+    pub binding: Binding,
+    pub registration: Value,
+    pub workload: Value,
 }
 
 #[derive(Debug)]
@@ -152,6 +157,21 @@ impl Kubernetes {
             game_service_port: origin.port,
         };
         Ok(View {
+            slot: origin.slot_id.clone(),
+            binding: Binding {
+                registration_uid: uid.to_owned(),
+                api_operation_id: registration["spec"]["operationId"]
+                    .as_str()
+                    .ok_or_else(reject)?
+                    .to_owned(),
+                statefulset_uid: objects.workload["metadata"]["uid"]
+                    .as_str()
+                    .ok_or_else(reject)?
+                    .to_owned(),
+                route_revision: route.route_revision.clone(),
+            },
+            registration,
+            workload: objects.workload,
             entry: Entry {
                 route,
                 targets: second.targets,

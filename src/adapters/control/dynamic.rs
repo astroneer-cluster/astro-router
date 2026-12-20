@@ -14,6 +14,7 @@ use std::{sync::Arc, time::Instant};
 use tokio::sync::Mutex;
 
 const ROUTES: &str = "/internal/relay/routes";
+mod startup;
 
 pub(super) struct Dynamic {
     kube: Kubernetes,
@@ -21,6 +22,7 @@ pub(super) struct Dynamic {
     approved: Approved,
     delivery: Mutex<Delivery>,
     refresh: Mutex<()>,
+    commands: Mutex<()>,
     address: SocketAddr,
     tls: TlsAcceptor,
 }
@@ -49,6 +51,7 @@ impl Dynamic {
             approved,
             delivery: Mutex::default(),
             refresh: Mutex::default(),
+            commands: Mutex::default(),
             address,
             tls,
         })
@@ -198,11 +201,29 @@ impl Dynamic {
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let mut body = json!(status);
         body["registration_uid"] = json!(view.entry.route.registration_uid);
-        body["route"] = if self.installed(&view.entry).await {
-            json!({"state":"installed","revision":view.entry.route.route_revision})
-        } else {
-            json!({"state":"pending"})
-        };
+        if let Some(game) = &status.ready_instance {
+            let pvc_uid = self.ready_claim(&view, game).await?;
+            body["pod_uid"] = json!(game.pod_uid);
+            body["game_started_at"] = json!(game.game_started_at.to_rfc3339());
+            body["pvc_uid"] = json!(pvc_uid);
+        }
+        let fresh = self
+            .inspect(id)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if view.entry != fresh.entry {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let delivery = self.delivery.lock().await;
+        body["route"] =
+            if let Some((snapshot_id, relays)) = delivery.evidence(&fresh.entry, Instant::now()) {
+                json!({
+                    "state":"installed","revision":fresh.entry.route.route_revision,
+                    "snapshot_id":snapshot_id,"relay_pod_uids":relays,
+                })
+            } else {
+                json!({"state":"pending"})
+            };
         Ok(Json(body).into_response())
     }
 }
