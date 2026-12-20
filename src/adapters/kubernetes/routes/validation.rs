@@ -268,10 +268,6 @@ impl Objects {
             identify(versions, slice, DISCOVERY, "EndpointSlice", ROUTER, name)?;
             let owners = meta["ownerReferences"].as_array().ok_or(INVALID_SLICE)?;
             let owner = named(owners, service).ok_or(INVALID_SLICE)?;
-            let port = slice["ports"]
-                .as_array()
-                .and_then(|ports| named(ports, port_name))
-                .ok_or(INVALID_SLICE)?;
             if meta["labels"]["kubernetes.io/service-name"] != service
                 || meta["labels"]["endpointslice.kubernetes.io/managed-by"]
                     != "endpointslice-controller.k8s.io"
@@ -280,12 +276,20 @@ impl Objects {
                 || owner["uid"] != uid
                 || owner["controller"] != true
                 || slice["addressType"] != "IPv4"
-                || port["protocol"] != "UDP"
-                || port["port"] != listener
             {
                 return Err(INVALID_SLICE);
             }
-            for endpoint in slice["endpoints"].as_array().ok_or(INVALID_SLICE)? {
+            // The EndpointSlice controller publishes null lists for zero Pods.
+            let endpoints = slice_entries(slice, "endpoints")?;
+            let ports = slice_entries(slice, "ports")?;
+            if endpoints.is_empty() && ports.is_empty() {
+                continue;
+            }
+            let port = named(ports, port_name).ok_or(INVALID_SLICE)?;
+            if port["protocol"] != "UDP" || port["port"] != listener {
+                return Err(INVALID_SLICE);
+            }
+            for endpoint in endpoints {
                 let conditions = &endpoint["conditions"];
                 if conditions["ready"] == false {
                     continue;
@@ -317,6 +321,14 @@ impl Objects {
             }
         }
         Ok(relays)
+    }
+}
+
+fn slice_entries<'a>(slice: &'a Value, key: &str) -> Result<&'a [Value], &'static str> {
+    match slice.get(key) {
+        Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(entries)) => Ok(entries),
+        _ => Err(INVALID_SLICE),
     }
 }
 

@@ -193,6 +193,8 @@ The GET response contains `snapshot_id`, a one-use `receipt`, `ttl_ms` (15000) a
 
 Start the relay expiry clock before the GET. Deduct the full five-second request timeout from the controller's acknowledgement window. Retry a stale ACK once against a refreshed snapshot. On invalidation or expiry remove all dynamic listeners and sessions. When the same Pod serves legacy listeners, retain its TCP readiness after the first successful application to preserve legacy Service endpoints during control outages. A relay serving only dynamic routes withdraws readiness on expiry.
 
+While a relay Deployment has zero Pods, K3s can publish an IPv4 EndpointSlice with empty or null `ports` and `endpoints`. Verify its Service owner UID, namespace, labels and controller before treating this placeholder as zero eligible targets. Keep the route pending during bootstrap and require the named UDP mapping on every populated slice. The diagnostic still requires at least one ready relay.
+
 Expose `registration_uid` and `route.state` for dynamic `GET /servers/{id}`. Recheck the live preflight and an unexpired ACK for every eligible relay on the same snapshot after the checker probe. Return `installed` with `route.revision`, `route.snapshot_id` and the full acknowledged `route.relay_pod_uids`. No eligible Pod, changed coverage, controller replacement or incomplete acknowledgement yields `pending`. Reject invalid mappings. A new controller starts with empty acknowledgements. The stable route revision is independent of a controller's snapshot IDs.
 
 ### Provisioned start ([#8](https://github.com/astroneer-cluster/astro-router/issues/8))
