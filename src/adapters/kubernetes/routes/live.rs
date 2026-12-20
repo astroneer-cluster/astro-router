@@ -47,6 +47,15 @@ impl Approved {
         }
         Ok(Self(slots))
     }
+
+    pub fn assignments<'a>(
+        &'a self,
+        inventory: &'a Inventory,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        inventory
+            .assignments()
+            .filter(|(_, slot)| self.0.contains_key(*slot))
+    }
 }
 
 pub struct View {
@@ -270,6 +279,24 @@ mod tests {
             read()?,
             objects,
         )
+    }
+
+    #[test]
+    fn background_reads_skip_retained_slots_outside_the_approved_pool() {
+        let registry =
+            Registry::parse(include_str!("../../../../tests/fixtures/registry.json")).unwrap();
+        let mut pool: Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/reservations.json"))
+                .unwrap();
+        pool["slots"][3]["owner"] =
+            json!({"kind":"registration","serverId":"retained","uid":"other-uid"});
+        let inventory = Inventory::parse(pool.to_string().as_bytes(), &registry).unwrap();
+        let approved = Approved::parse(br#"[{"slot_id":"slot-03","service":"slot-03-relay","port":8777,"direct_ipv4":"192.0.2.3"}]"#).unwrap();
+        assert_eq!(inventory.assignments().count(), 2);
+        assert_eq!(
+            approved.assignments(&inventory).collect::<Vec<_>>(),
+            [(ID, "slot-03")]
+        );
     }
 
     #[test]

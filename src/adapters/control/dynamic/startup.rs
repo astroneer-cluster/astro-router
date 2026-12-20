@@ -255,7 +255,7 @@ impl Dynamic {
         let Ok(inventory) = self.kube.inventory(&self.registry).await else {
             return;
         };
-        for (id, slot) in inventory.assignments() {
+        for (id, slot) in self.approved.assignments(&inventory) {
             let Ok(view) = self
                 .kube
                 .route_view(&self.registry, &self.approved, id, Some(slot))

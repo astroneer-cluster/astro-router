@@ -146,7 +146,7 @@ impl Dynamic {
     async fn entries(&self) -> Result<Vec<Entry>, DiscoveryError> {
         let inventory = self.kube.inventory(&self.registry).await?;
         let mut entries = Vec::new();
-        for (id, slot) in inventory.assignments() {
+        for (id, slot) in self.approved.assignments(&inventory) {
             match self
                 .kube
                 .route_view(&self.registry, &self.approved, id, Some(slot))
