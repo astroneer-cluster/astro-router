@@ -1,11 +1,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddrV4},
 };
 
 use serde_json::{Value, json};
 
-use super::{GROUP, INVENTORY, Objects, Observation, Registry, Relay, UID_LABEL};
+use super::{GROUP, INVENTORY, Objects, Observation, Registry, Relay, UID_LABEL, live::Origin};
 use crate::{
     adapters::kubernetes::version,
     domain::reservations::{Candidate, Inventory},
@@ -50,6 +50,32 @@ fn identify<'a>(
     Ok(uid)
 }
 
+pub(super) enum OriginCheck<'a> {
+    Diagnostic(&'a str, u16),
+    Approved(&'a Origin),
+}
+
+impl<'a> OriginCheck<'a> {
+    fn resolve(self, route: &Candidate<'_>) -> Result<(&'a str, u16), &'static str> {
+        let mismatch = "unapproved route origin";
+        match self {
+            Self::Diagnostic(name, port) if route.origin == Some((name, port)) => Ok((name, port)),
+            Self::Approved(origin) if route.slot_id == origin.slot_id => {
+                let pair = (origin.service.as_str(), origin.port);
+                let matches = match origin.direct_ipv4 {
+                    Some(ip) => {
+                        route.ingress.is_none()
+                            && route.endpoint == SocketAddrV4::new(ip, origin.port)
+                    }
+                    None => route.ingress == Some("playit") && route.origin == Some(pair),
+                };
+                matches.then_some(pair).ok_or(mismatch)
+            }
+            _ => Err(mismatch),
+        }
+    }
+}
+
 impl Objects {
     pub(super) fn validate(
         &self,
@@ -58,7 +84,7 @@ impl Objects {
         origin: &str,
         port: u16,
     ) -> Result<Observation, &'static str> {
-        let observation = self.candidate(registry, id, origin, port)?;
+        let observation = self.candidate(registry, id, OriginCheck::Diagnostic(origin, port))?;
         if observation.targets.is_empty() {
             return Err("no ready relay endpoints");
         }
@@ -69,8 +95,7 @@ impl Objects {
         &self,
         registry: &Registry,
         id: &str,
-        origin: &str,
-        port: u16,
+        check: OriginCheck<'_>,
     ) -> Result<Observation, &'static str> {
         let mut versions = Versions::new();
         let uid = identify(
@@ -105,8 +130,8 @@ impl Objects {
             nonempty(&self.inventory["data"]["reservations.json"]).ok_or("missing reservations")?;
         let inventory = Inventory::parse(contents.as_bytes(), registry)?;
         let route = inventory.candidate(id, uid, revision)?;
-        if route.origin != Some((origin, port))
-            || status["endpoint"]["ipv4"] != route.endpoint.ip().to_string()
+        let (origin, port) = check.resolve(&route)?;
+        if status["endpoint"]["ipv4"] != route.endpoint.ip().to_string()
             || status["endpoint"]["port"] != route.endpoint.port()
         {
             return Err("route origin or public endpoint mismatch");
@@ -148,6 +173,9 @@ impl Objects {
         Ok(Observation {
             server_id: id.into(),
             route_revision: revision.into(),
+            endpoint: route.endpoint,
+            listener_port: route.listener_port,
+            game_service_port: route.game_service_port,
             relay_pod_uids: targets.iter().map(|target| target.uid.clone()).collect(),
             targets,
             versions,

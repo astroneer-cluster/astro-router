@@ -12,7 +12,7 @@ use serde::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{registry::Registry, valid_server_id};
+use super::{present, registry::Registry, valid_server_id};
 
 const INVALID: &str = "invalid reservation inventory";
 
@@ -63,11 +63,6 @@ enum Owner {
     Registration { server_id: String, uid: String },
 }
 
-// Optional fields may be omitted, but a present field must never be null.
-fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
-}
-
 // Only accept objects, preserving Serde's duplicate-key checks on the wire.
 struct Object<T>(T);
 
@@ -93,7 +88,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 
 #[derive(Serialize)]
 pub struct Candidate<'a> {
-    slot_id: &'a str,
+    pub(crate) slot_id: &'a str,
     pub(crate) endpoint: SocketAddrV4,
     pub(crate) listener_port: u16,
     game_service: String,
@@ -101,6 +96,8 @@ pub struct Candidate<'a> {
     pub(crate) game_pod_port: u16,
     #[serde(skip)]
     pub(crate) origin: Option<(&'a str, u16)>,
+    #[serde(skip)]
+    pub(crate) ingress: Option<&'a str>,
 }
 
 impl Inventory {
@@ -109,7 +106,7 @@ impl Inventory {
             .iter()
             .filter_map(|Object(slot)| match &slot.owner {
                 Some(Object(Owner::Registration { server_id, .. }))
-                    if slot.ingress.as_deref() == Some("playit") =>
+                    if self.version == 1 || slot.ingress.as_deref() == Some("playit") =>
                 {
                     Some((server_id.as_str(), slot.id.as_str()))
                 }
@@ -218,6 +215,7 @@ impl Inventory {
                 game_service_port: slot.game_service_port,
                 game_pod_port: slot.game_pod_port.unwrap_or(8777),
                 origin: slot.origin_service.as_deref().zip(slot.origin_service_port),
+                ingress: slot.ingress.as_deref(),
             });
         }
         Err("missing reservation owner")

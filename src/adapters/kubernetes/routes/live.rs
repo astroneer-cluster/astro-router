@@ -2,20 +2,24 @@ use super::*;
 use crate::{
     application::Unavailable,
     domain::{
-        delivery::{Entry, Route},
+        delivery::{Entry, Route, valid_direct_ip},
         lifecycle::provisioning::Binding,
+        present,
         registry::{Policy, Server},
         reservations::Inventory,
     },
 };
 use serde::Deserialize;
+use std::net::Ipv4Addr;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Origin {
-    slot_id: String,
-    service: String,
-    port: u16,
+pub(super) struct Origin {
+    pub(super) slot_id: String,
+    pub(super) service: String,
+    pub(super) port: u16,
+    #[serde(default, deserialize_with = "present")]
+    pub(super) direct_ipv4: Option<Ipv4Addr>,
 }
 
 pub struct Approved(BTreeMap<String, Origin>);
@@ -24,10 +28,14 @@ impl Approved {
     pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
         let mut slots = BTreeMap::new();
         let mut pairs = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
         for origin in serde_json::from_slice::<Vec<Origin>>(bytes).map_err(|_| INVALID)? {
             if !valid_server_id(&origin.slot_id)
                 || !valid_origin_name(&origin.service)
                 || origin.port == 0
+                || origin.direct_ipv4.is_some_and(|ip| {
+                    origin.port != 8777 || !valid_direct_ip(ip) || !addresses.insert(ip)
+                })
                 || !pairs.insert((origin.service.clone(), origin.port))
                 || slots.insert(origin.slot_id.clone(), origin).is_some()
             {
@@ -106,41 +114,46 @@ impl Kubernetes {
                 .await
                 .map_err(|_| Unavailable)?;
             let observation = objects
-                .candidate(registry, id, &origin.service, origin.port)
+                .candidate(registry, id, validation::OriginCheck::Approved(origin))
                 .map_err(|_| reject())?;
             Ok::<_, DiscoveryError>((observation, objects))
         };
         let (first, _) = read().await?;
         let (second, objects) = read().await?;
-        let inventory = Inventory::parse(
-            objects.inventory["data"]["reservations.json"]
-                .as_str()
-                .ok_or(Unavailable)?
-                .as_bytes(),
-            registry,
-        )
-        .map_err(|_| reject())?;
-        if !inventory
-            .assignments()
-            .any(|(owner, slot)| owner == id && slot == origin.slot_id)
-        {
-            return Err(reject());
+        View::from_observations(registration, origin, first, second, objects)
+    }
+
+    pub async fn authentic_relay(&self, relay: &Relay) -> Result<bool, Unavailable> {
+        if !valid_origin_name(&relay.name) || relay.uid.is_empty() {
+            return Ok(false);
         }
+        let url = format!("{API}/api/v1/namespaces/astro-router/pods/{}", relay.name);
+        let Some(pod) = self.get::<Value>(url, &token().await?).await? else {
+            return Ok(false);
+        };
+        Ok(is_relay(&pod, relay))
+    }
+}
+
+impl View {
+    fn from_observations(
+        registration: Value,
+        origin: &Origin,
+        first: Observation,
+        second: Observation,
+        objects: Objects,
+    ) -> Result<Self, DiscoveryError> {
+        let id = second.server_id.as_str();
+        let uid = registration["metadata"]["uid"]
+            .as_str()
+            .ok_or(Unavailable)?;
+        let reject = || DiscoveryError::Rejected(uid.to_owned());
         if first != second
             || registration["metadata"]["resourceVersion"]
                 != objects.registration["metadata"]["resourceVersion"]
             || objects.registration["metadata"]["uid"] != uid
         {
             return Err(DiscoveryError::Unavailable);
-        }
-        let endpoint = &status["endpoint"];
-        let ip = endpoint["ipv4"]
-            .as_str()
-            .ok_or(Unavailable)?
-            .parse()
-            .map_err(|_| Unavailable)?;
-        if endpoint["port"] != origin.port {
-            return Err(reject());
         }
         let resources = second
             .versions
@@ -153,8 +166,9 @@ impl Kubernetes {
             server_id: id.into(),
             registration_uid: uid.into(),
             route_revision: second.route_revision,
-            listener_port: origin.port,
-            game_service_port: origin.port,
+            listener_port: second.listener_port,
+            game_service_port: second.game_service_port,
+            direct_ipv4: origin.direct_ipv4,
         };
         Ok(View {
             slot: origin.slot_id.clone(),
@@ -180,22 +194,11 @@ impl Kubernetes {
             server: Server {
                 server_id: id.into(),
                 policy: Policy::OnDemand,
-                endpoint: std::net::SocketAddrV4::new(ip, origin.port),
-                listener_port: origin.port,
-                game_service_port: origin.port,
+                endpoint: second.endpoint,
+                listener_port: second.listener_port,
+                game_service_port: second.game_service_port,
             },
         })
-    }
-
-    pub async fn authentic_relay(&self, relay: &Relay) -> Result<bool, Unavailable> {
-        if !valid_origin_name(&relay.name) || relay.uid.is_empty() {
-            return Ok(false);
-        }
-        let url = format!("{API}/api/v1/namespaces/astro-router/pods/{}", relay.name);
-        let Some(pod) = self.get::<Value>(url, &token().await?).await? else {
-            return Ok(false);
-        };
-        Ok(is_relay(&pod, relay))
     }
 }
 
@@ -215,6 +218,161 @@ fn is_relay(pod: &Value, relay: &Relay) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    const ID: &str = "contract-test";
+    const REVISION: &str =
+        "sha256:4f869d4f472e11047c633097472045c06dc51379a006ed8e6d6c83abffbf7171";
+
+    fn direct_fixture() -> Objects {
+        let mut objects = super::super::tests::fixture();
+        objects.inventory["data"]["reservations.json"] =
+            json!(include_str!("../../../../tests/fixtures/reservations.json"));
+        objects.registration["status"]["routeRevision"] = json!(REVISION);
+        objects.registration["status"]["endpoint"]["port"] = json!(8777);
+        objects.workload["spec"]["template"]["spec"]["containers"][0]["ports"][0]["containerPort"] =
+            json!(8777);
+        objects.game["spec"]["ports"][0]["port"] = json!(8778);
+        objects.origin["spec"]["ports"][0]["port"] = json!(8777);
+        objects.origin["spec"]["ports"][0]["targetPort"] = json!(18779);
+        for (index, slice) in objects.slices["items"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            slice["ports"][0]["port"] = json!(18779);
+            slice["endpoints"][0]["nodeName"] = json!(format!("worker-{index}"));
+        }
+        objects
+    }
+
+    fn direct() -> Origin {
+        Origin {
+            slot_id: "slot-03".into(),
+            service: "slot-03-relay".into(),
+            port: 8777,
+            direct_ipv4: Some([192, 0, 2, 3].into()),
+        }
+    }
+
+    fn observe(objects: Objects, origin: &Origin) -> Result<View, DiscoveryError> {
+        let registry =
+            Registry::parse(include_str!("../../../../tests/fixtures/registry.json")).unwrap();
+        let read = || {
+            objects
+                .candidate(&registry, ID, validation::OriginCheck::Approved(origin))
+                .map_err(|_| DiscoveryError::Rejected(ID.to_owned()))
+        };
+        View::from_observations(
+            objects.registration.clone(),
+            origin,
+            read()?,
+            read()?,
+            objects,
+        )
+    }
+
+    #[test]
+    fn direct_live_view_delivers_verified_ports_and_requires_all_current_relay_acks() {
+        use crate::domain::delivery::{Delivery, TTL};
+        use std::time::Instant;
+        let view = observe(direct_fixture(), &direct()).unwrap();
+        assert_eq!(view.server.endpoint.to_string(), "192.0.2.3:8777");
+        assert_eq!(view.server.listener_port, 18779);
+        assert_eq!(view.server.game_service_port, 8778);
+        assert_eq!(view.binding.route_revision, REVISION);
+        assert_eq!(view.slot, "slot-03");
+        let entry = view.entry;
+        let now = Instant::now();
+        let mut delivery = Delivery::default();
+        assert_eq!(entry.targets.len(), 2);
+        for relay in &entry.targets {
+            let snapshot = delivery.issue(vec![entry.clone()], relay, now);
+            assert_eq!(
+                serde_json::to_value(&snapshot.routes).unwrap(),
+                json!([{
+                    "server_id":ID, "registration_uid":"84c0d959-a65d-40cd-bbc1-947991ebc532",
+                    "route_revision":REVISION, "listener_port":18779, "game_service_port":8778,
+                    "direct_ipv4":"192.0.2.3"
+                }])
+            );
+            assert!(!delivery.installed(&entry, now));
+            assert!(delivery.ack(relay, &snapshot.snapshot_id, &snapshot.receipt, now));
+        }
+        assert!(delivery.installed(&entry, now));
+        assert!(!delivery.installed(&entry, now + TTL));
+        let mut changed = direct_fixture();
+        changed.slices["items"][1]["endpoints"][0]["targetRef"]["uid"] = json!("replacement");
+        let replacement = observe(changed, &direct()).unwrap();
+        assert!(!delivery.installed(&replacement.entry, now));
+    }
+
+    #[test]
+    fn direct_live_view_rejects_unapproved_or_changed_bindings_and_preserves_playit() {
+        let mut origin = direct();
+        origin.direct_ipv4 = None;
+        assert!(observe(direct_fixture(), &origin).is_err());
+        origin.port = 35769;
+        let playit = observe(super::super::tests::fixture(), &origin).unwrap();
+        assert!(playit.entry.route.direct_ipv4.is_none());
+        assert!(observe(super::super::tests::fixture(), &direct()).is_err());
+        origin = direct();
+        origin.direct_ipv4 = Some([192, 0, 2, 4].into());
+        assert!(observe(direct_fixture(), &origin).is_err());
+        origin = direct();
+        origin.slot_id = "slot-04".into();
+        assert!(observe(direct_fixture(), &origin).is_err());
+        for (field, path, value) in [
+            ("registration", "/metadata/uid", json!("different")),
+            ("registration", "/status/routeRevision", json!("stale")),
+            ("registration", "/status/endpoint/port", json!(8778)),
+            ("origin", "/spec/ports/0/targetPort", json!(18780)),
+            ("slices", "/items/1/ports/0/port", json!(18780)),
+            ("game", "/spec/ports/0/port", json!(8777)),
+            (
+                "workload",
+                "/spec/template/spec/containers/0/ports/0/containerPort",
+                json!(8778),
+            ),
+        ] {
+            let mut objects = direct_fixture();
+            let resource = match field {
+                "registration" => &mut objects.registration,
+                "origin" => &mut objects.origin,
+                "slices" => &mut objects.slices,
+                "game" => &mut objects.game,
+                "workload" => &mut objects.workload,
+                _ => unreachable!(),
+            };
+            *resource.pointer_mut(path).unwrap() = value;
+            assert!(observe(objects, &direct()).is_err(), "{field} {path}");
+        }
+    }
+    #[test]
+    fn direct_origins_require_distinct_unicast_addresses_and_udp_8777() {
+        let item = json!({"slot_id":"slot-03","service":"slot-03-relay","port":8777,"direct_ipv4":"192.0.2.3"});
+        let approve = |items: Value| Approved::parse(items.to_string().as_bytes()).is_ok();
+        assert!(approve(json!([item])));
+        let mut other = item.clone();
+        other["slot_id"] = json!("slot-04");
+        other["service"] = json!("slot-04-relay");
+        assert!(!approve(json!([item, other])));
+        other["direct_ipv4"] = json!("192.0.2.4");
+        assert!(approve(json!([item, other])));
+        other["port"] = json!(18780);
+        assert!(!approve(json!([other])));
+        for invalid in [
+            json!(null),
+            json!("0.0.0.0"),
+            json!("127.0.0.1"),
+            json!("224.0.0.1"),
+            json!("255.255.255.255"),
+        ] {
+            let mut bad = item.clone();
+            bad["direct_ipv4"] = invalid;
+            assert!(!approve(json!([bad])));
+        }
+    }
     #[test]
     fn require_authenticated_pod_source_uid_and_service_account() {
         let relay = Relay {

@@ -8,6 +8,7 @@ fn route() -> Route {
         route_revision: format!("sha256:{}", "a".repeat(64)),
         listener_port: 35769,
         game_service_port: 35769,
+        direct_ipv4: None,
     }
 }
 
@@ -17,6 +18,49 @@ fn relay(uid: &str, ip: u8) -> Relay {
         name: format!("relay-{uid}"),
         ip: [10, 42, 0, ip].into(),
     }
+}
+
+#[test]
+fn direct_snapshot_preserves_translated_ports_without_relaxing_playit() {
+    use serde_json::json;
+    let registry = Registry::parse(include_str!("../../../tests/fixtures/registry.json")).unwrap();
+    let playit = serde_json::to_value(route()).unwrap();
+    assert!(playit.get("direct_ipv4").is_none());
+    let mut first = playit.clone();
+    first["listener_port"] = json!(18779);
+    first["game_service_port"] = json!(8778);
+    let valid = |items| {
+        serde_json::from_value::<Vec<Route>>(items)
+            .is_ok_and(|routes| valid_routes(&routes, &registry))
+    };
+    assert!(!valid(json!([first])));
+    first["direct_ipv4"] = json!("192.0.2.3");
+    assert!(valid(json!([first])));
+    let mut second = first.clone();
+    second["server_id"] = json!("another");
+    second["registration_uid"] = json!("uid-b");
+    second["listener_port"] = json!(18780);
+    second["game_service_port"] = json!(8777);
+    assert!(!valid(json!([first, second])));
+    second["direct_ipv4"] = json!("192.0.2.4");
+    assert!(valid(json!([first, second])));
+    for (key, value) in [
+        ("direct_ipv4", json!("192.0.2.1")),
+        ("direct_ipv4", json!("0.0.0.0")),
+        ("direct_ipv4", json!("224.0.0.1")),
+        ("direct_ipv4", json!("127.0.0.1")),
+        ("listener_port", json!(18777)),
+        ("listener_port", json!(18779)),
+        ("listener_port", json!(0)),
+        ("game_service_port", json!(0)),
+    ] {
+        let mut invalid = second.clone();
+        invalid[key] = value;
+        assert!(!valid(json!([first, invalid])), "{key}");
+    }
+    let mut null = playit;
+    null["direct_ipv4"] = json!(null);
+    assert!(!valid(json!([null])));
 }
 
 #[test]

@@ -55,6 +55,21 @@ astro-router relay
 
 For directly assigned addresses, set `ROUTER_RELAY_BIND_MODE=endpoint`. See the [relay contract](docs/SPEC.md#static-relay) for supported mappings, flow limits and Service replacement.
 
+## Install provisioned routes
+
+For an isolated single-node deployment, follow the [relay delivery contract](docs/SPEC.md#relay-route-delivery). Keep dynamic routes disabled until the matching inventory, private origin Services, controller permissions and relay client certificates are in place. Upgrade the relay first and keep it in `listener` mode. Set `ROUTER_DYNAMIC_ROUTES_ENABLED=true` on relay and control.
+
+Control reads a JSON array from `ROUTER_DYNAMIC_ORIGINS_FILE`. For Direct v1, bind each slot to its separately approved public IPv4 address and private origin Service on UDP 8777. For example, the [test inventory](tests/fixtures/reservations.json) uses the following entries.
+
+```json
+[
+  {"slot_id":"slot-03","service":"slot-03-relay","port":8777,"direct_ipv4":"192.0.2.3"},
+  {"slot_id":"slot-04","service":"slot-04-relay","port":8777,"direct_ipv4":"192.0.2.4"}
+]
+```
+
+For Playit v2, omit `direct_ipv4` and use the reserved tunnel port throughout. Verify that every eligible relay acknowledges the route revision before initial start. Check external connectivity independently.
+
 ## Local build and verification
 
 Build the current CLI from `astro-router/` and check its help output.

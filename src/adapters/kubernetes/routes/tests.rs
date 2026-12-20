@@ -27,7 +27,7 @@ fn shared_fixture() -> Objects {
     }
 }
 
-fn fixture() -> Objects {
+pub(super) fn fixture() -> Objects {
     let mut objects = shared_fixture();
     let slice = &objects.slices["items"][0];
     let mut other = slice.clone();
@@ -55,7 +55,11 @@ fn checks_the_shared_preflight_fixture_without_reported_installation() {
     assert!(inspect(&objects).is_err());
     assert!(
         objects
-            .candidate(&registry(), ID, ORIGIN, PORT)
+            .candidate(
+                &registry(),
+                ID,
+                validation::OriginCheck::Diagnostic(ORIGIN, PORT)
+            )
             .unwrap()
             .targets
             .is_empty()
@@ -65,7 +69,13 @@ fn checks_the_shared_preflight_fixture_without_reported_installation() {
 #[test]
 fn empty_controller_slices_keep_bootstrap_pending_without_relaxing_ownership_or_ports() {
     let mut objects = shared_fixture();
-    let candidate = |objects: &Objects| objects.candidate(&registry(), ID, ORIGIN, PORT);
+    let candidate = |objects: &Objects| {
+        objects.candidate(
+            &registry(),
+            ID,
+            validation::OriginCheck::Diagnostic(ORIGIN, PORT),
+        )
+    };
     for empty in [Value::Null, json!([])] {
         let slice = &mut objects.slices["items"][0];
         slice["ports"] = empty.clone();
