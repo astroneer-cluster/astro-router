@@ -1,6 +1,7 @@
 use chrono::{DateTime, FixedOffset};
 use serde::Deserialize;
 
+pub mod delivery;
 pub mod election;
 pub mod lifecycle;
 pub mod registry;

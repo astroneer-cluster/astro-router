@@ -53,6 +53,13 @@ fn checks_the_shared_preflight_fixture_without_reported_installation() {
     );
     objects.slices["items"][0]["endpoints"][0]["conditions"]["ready"] = json!(false);
     assert!(inspect(&objects).is_err());
+    assert!(
+        objects
+            .candidate(&registry(), ID, ORIGIN, PORT)
+            .unwrap()
+            .targets
+            .is_empty()
+    );
 }
 
 #[test]

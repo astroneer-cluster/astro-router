@@ -1,10 +1,10 @@
 use super::*;
 
-async fn bind(ip: Ipv4Addr, port: u16) -> UdpSocket {
+pub(super) async fn bind(ip: Ipv4Addr, port: u16) -> UdpSocket {
     UdpSocket::bind((ip, port)).await.unwrap()
 }
 
-fn target(socket: &UdpSocket) -> Target {
+pub(super) fn target(socket: &UdpSocket) -> Target {
     let address = socket.local_addr().unwrap();
     Target {
         host: address.ip().to_string(),
@@ -12,7 +12,7 @@ fn target(socket: &UdpSocket) -> Target {
     }
 }
 
-async fn round_trip(
+pub(super) async fn round_trip(
     client: &UdpSocket,
     listener: SocketAddr,
     backend: &UdpSocket,

@@ -104,6 +104,19 @@ pub struct Candidate<'a> {
 }
 
 impl Inventory {
+    pub fn assignments(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.slots
+            .iter()
+            .filter_map(|Object(slot)| match &slot.owner {
+                Some(Object(Owner::Registration { server_id, .. }))
+                    if slot.ingress.as_deref() == Some("playit") =>
+                {
+                    Some((server_id.as_str(), slot.id.as_str()))
+                }
+                _ => None,
+            })
+    }
+
     pub fn parse(bytes: &[u8], registry: &Registry) -> Result<Self, &'static str> {
         let Object(inventory): Object<Self> = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
         inventory.validate(registry)?;
