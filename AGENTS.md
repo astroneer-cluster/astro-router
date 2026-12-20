@@ -19,11 +19,20 @@ Use these steps for every repository change.
 
 1. **Brainstorm.** Agree on the goal, scope, approach, and acceptance criteria.
 2. **Record the SPEC.** Document expected behavior, deliverables, acceptance criteria, and dependencies before implementation.
-3. **Track the work in GitHub.** Open or update an issue in the owning repository. Link the SPEC and, when applicable, the parent orchestrator issue. Record the GitHub issue number before starting implementation.
+3. **Track the work in GitHub.** Open or update an issue in the owning repository. Link the SPEC and, when applicable, the parent orchestrator issue. Record the GitHub issue number before starting implementation. Follow the [project workflow](#github-project-issue-management) through closure.
 4. **Implement and verify.** Work on a short-lived branch based on the current `main`. Follow the repository's TDD and Tidy First practices and run the applicable checks.
 5. **Open a pull request.** Target `main`, link the tracking issue, and include verification steps and results.
 6. **Obtain code review.** Have someone other than the author review the pull request. Address blocking findings and rerun the applicable checks.
 7. **Merge.** Merge into `main` once the required review, CI checks, and branch protection conditions are satisfied.
+
+### GitHub Project issue management
+
+Use the [Astroneer Cluster board](https://github.com/orgs/astroneer-cluster/projects/3/views/1) and [priority table](https://github.com/orgs/astroneer-cluster/projects/3/views/2) throughout steps 3–7.
+
+- **Register.** For cross-repository work, add the owning issue as a GitHub sub-issue of the parent in `astroneer-cluster/orchestrator`. Open orchestrator issues and sub-issues of project items are added automatically. Verify membership for every issue. Use the issue’s **Projects** menu to add standalone child-repository issues and any missing items to Astroneer Cluster.
+- **Plan.** Set `Status` to `Todo` for new work. Set `우선순위` to P0, P1 or P2 in delivery order, with P0 first. A parent used only for tracking may omit priority. Record the next action and any blocking issue references in `다음 작업 및 선행 조건`.
+- **Start and review.** Move active work to `In Progress`. Refresh the next action and dependencies at review, handoff or blockage. Use `Refs` in partial PRs. Reserve `Closes` for a PR that satisfies all acceptance criteria.
+- **Finish.** Record the merged PR and verification evidence in the issue. Keep it open while required checks remain. Close it when accepted and verify that the project moves it to `Done`. On reopening, restore `Todo` or `In Progress` and update the next action.
 
 ## Repository Work and Verification
 
