@@ -27,12 +27,14 @@ use crate::{
     domain::registry::Registry,
 };
 
+mod dynamic;
 mod operations;
+use dynamic::Dynamic;
 
 const MAX_CONNECTIONS: usize = 64;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn enabled(name: &str) -> Result<bool, String> {
+pub(super) fn enabled(name: &str) -> Result<bool, String> {
     match env::var(name).as_deref() {
         Ok("true") => Ok(true),
         Ok("false") | Err(env::VarError::NotPresent) => Ok(false),
@@ -87,11 +89,26 @@ pub async fn run() -> Result<(), String> {
     } else {
         None
     };
-    let control = Control::new(registry, kube, checker, lifecycle);
+    let dynamic = enabled("ROUTER_DYNAMIC_ROUTES_ENABLED")?
+        .then(|| Dynamic::load(kube.clone(), registry.clone()))
+        .transpose()?
+        .map(Arc::new);
+    let mut control = Control::new(registry, kube, checker, lifecycle);
+    control.dynamic = dynamic.clone();
     let listener = TcpListener::bind(address)
         .await
         .map_err(|e| format!("cannot bind control listener ({e})"))?;
-    let serving = serve(listener, tls, control);
+    let serving = async {
+        let mut api = std::pin::pin!(serve(listener, tls, control));
+        if let Some(dynamic) = dynamic {
+            tokio::select! {
+                result = &mut api => result,
+                result = dynamic.serve() => result,
+            }
+        } else {
+            api.await
+        }
+    };
     let result = if let Some(leader) = leadership {
         tokio::select! {
             biased;
@@ -136,6 +153,7 @@ struct Control<W, C> {
     workloads: W,
     checker: C,
     lifecycle: HashMap<String, Lifecycle>,
+    dynamic: Option<Arc<Dynamic>>,
 }
 
 impl<W: Platform, C: Health> Control<W, C> {
@@ -151,6 +169,7 @@ impl<W: Platform, C: Health> Control<W, C> {
             workloads,
             checker,
             lifecycle,
+            dynamic: None,
         }
     }
 
@@ -177,6 +196,19 @@ impl<W: Platform, C: Health> Control<W, C> {
             return StatusCode::NOT_FOUND.into_response();
         };
         let Some(server) = self.registry.get(id) else {
+            if let Some(dynamic) = &self.dynamic
+                && req.method() == Method::GET
+            {
+                let mut response = dynamic
+                    .status(id, &self.checker)
+                    .await
+                    .unwrap_or_else(IntoResponse::into_response);
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                return response;
+            }
             return StatusCode::NOT_FOUND.into_response();
         };
         if req.method() != Method::GET {
@@ -217,25 +249,41 @@ async fn serve(
             }
         });
     }
+    let api = serve_tls(listener, tls, move |request, _| {
+        let app = control.clone();
+        async move { app.handle(request).await }
+    });
+    tokio::select! {
+        Some(_) = workers.join_next(), if !workers.is_empty() => Err(std::io::Error::other("lifecycle worker stopped")),
+        result = api => result,
+    }
+}
+
+async fn serve_tls<F, Fut>(
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    handler: F,
+) -> std::io::Result<()>
+where
+    F: Fn(Request<hyper::body::Incoming>, SocketAddr) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send,
+{
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
-            Some(_) = workers.join_next(), if !workers.is_empty() => {
-                return Err(std::io::Error::other("lifecycle worker stopped"));
-            }
             next = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let (socket, _) = match next {
+                let (socket, peer) = match next {
                     Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted) => continue,
                     result => result?,
                 };
                 let tls = tls.clone();
-                let control = control.clone();
+                let handler = handler.clone();
                 connections.spawn(async move {
                     let _ = timeout(CONNECTION_TIMEOUT, async {
                         let Ok(stream) = tls.accept(socket).await else {return};
                         let service = service_fn(move |request| {
-                            let control = control.clone();
-                            async move { Ok::<_,Infallible>(control.handle(request).await) }
+                            let response = handler(request,peer);
+                            async move { Ok::<_,Infallible>(response.await) }
                         });
                         let _ = http1::Builder::new()
                             .keep_alive(false)

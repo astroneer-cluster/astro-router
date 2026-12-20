@@ -14,9 +14,12 @@ use tokio::{
 };
 
 use super::credential;
-use crate::domain::registry::{Registry, Server};
+use crate::domain::{
+    delivery::MAX_LISTENERS,
+    registry::{Registry, Server},
+};
 
-const MAX_LISTENERS: usize = 128;
+mod dynamic;
 const MAX_DATAGRAM: usize = 65_507;
 const QUEUE_SIZE: usize = 4;
 
@@ -64,7 +67,11 @@ pub async fn run() -> Result<(), String> {
     let registry =
         Registry::parse(std::str::from_utf8(&bytes).map_err(|_| "invalid registry encoding")?)?;
     let count = registry.servers().len();
-    if !(1..=MAX_LISTENERS).contains(&count) {
+    let dynamic = super::control::enabled("ROUTER_DYNAMIC_ROUTES_ENABLED")?;
+    if dynamic && bind_endpoint {
+        return Err("dynamic relay requires listener mode".into());
+    }
+    if count > MAX_LISTENERS || (!dynamic && count == 0) {
         return Err(format!(
             "relay requires between 1 and {MAX_LISTENERS} static routes"
         ));
@@ -85,6 +92,12 @@ pub async fn run() -> Result<(), String> {
     let mut listeners = JoinSet::new();
     for (listener, target) in sockets {
         listeners.spawn(forward(listener, target, limits.clone()));
+    }
+    if dynamic {
+        tokio::select! {
+            result=dynamic::run(&registry,limits)=>return result,
+            _=listeners.join_next(), if !listeners.is_empty()=>return Err("static listener exited".into()),
+        }
     }
     match listeners.join_next().await {
         Some(Ok(Err(error))) => Err(format!("relay listener failed ({error})")),

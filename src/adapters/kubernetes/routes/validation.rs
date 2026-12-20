@@ -5,7 +5,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{GROUP, INVENTORY, Objects, Observation, Registry, UID_LABEL};
+use super::{GROUP, INVENTORY, Objects, Observation, Registry, Relay, UID_LABEL};
 use crate::{
     adapters::kubernetes::version,
     domain::reservations::{Candidate, Inventory},
@@ -52,6 +52,20 @@ fn identify<'a>(
 
 impl Objects {
     pub(super) fn validate(
+        &self,
+        registry: &Registry,
+        id: &str,
+        origin: &str,
+        port: u16,
+    ) -> Result<Observation, &'static str> {
+        let observation = self.candidate(registry, id, origin, port)?;
+        if observation.targets.is_empty() {
+            return Err("no ready relay endpoints");
+        }
+        Ok(observation)
+    }
+
+    pub(super) fn candidate(
         &self,
         registry: &Registry,
         id: &str,
@@ -124,7 +138,7 @@ impl Objects {
         self.validate_game(id, uid, &route)?;
         let origin_uid = identify(&mut versions, &self.origin, "v1", "Service", ROUTER, origin)?;
         let port_name = self.origin_port_name(port, route.listener_port)?;
-        let relay_pod_uids = self.eligible_relays(
+        let targets = self.eligible_relays(
             &mut versions,
             origin,
             origin_uid,
@@ -134,7 +148,8 @@ impl Objects {
         Ok(Observation {
             server_id: id.into(),
             route_revision: revision.into(),
-            relay_pod_uids,
+            relay_pod_uids: targets.iter().map(|target| target.uid.clone()).collect(),
+            targets,
             versions,
         })
     }
@@ -235,7 +250,7 @@ impl Objects {
         uid: &str,
         port_name: &str,
         listener: u16,
-    ) -> Result<BTreeSet<String>, &'static str> {
+    ) -> Result<BTreeSet<Relay>, &'static str> {
         let list = &self.slices;
         if list["apiVersion"] != DISCOVERY
             || list["kind"] != "EndpointSliceList"
@@ -244,6 +259,7 @@ impl Objects {
             return Err(INVALID_SLICE);
         }
         let mut relays = BTreeSet::new();
+        let mut uids = BTreeSet::new();
         let mut names = BTreeSet::new();
         let mut addresses = BTreeSet::new();
         for slice in list["items"].as_array().ok_or(INVALID_SLICE)? {
@@ -252,10 +268,6 @@ impl Objects {
             identify(versions, slice, DISCOVERY, "EndpointSlice", ROUTER, name)?;
             let owners = meta["ownerReferences"].as_array().ok_or(INVALID_SLICE)?;
             let owner = named(owners, service).ok_or(INVALID_SLICE)?;
-            let port = slice["ports"]
-                .as_array()
-                .and_then(|ports| named(ports, port_name))
-                .ok_or(INVALID_SLICE)?;
             if meta["labels"]["kubernetes.io/service-name"] != service
                 || meta["labels"]["endpointslice.kubernetes.io/managed-by"]
                     != "endpointslice-controller.k8s.io"
@@ -264,12 +276,20 @@ impl Objects {
                 || owner["uid"] != uid
                 || owner["controller"] != true
                 || slice["addressType"] != "IPv4"
-                || port["protocol"] != "UDP"
-                || port["port"] != listener
             {
                 return Err(INVALID_SLICE);
             }
-            for endpoint in slice["endpoints"].as_array().ok_or(INVALID_SLICE)? {
+            // The EndpointSlice controller publishes null lists for zero Pods.
+            let endpoints = slice_entries(slice, "endpoints")?;
+            let ports = slice_entries(slice, "ports")?;
+            if endpoints.is_empty() && ports.is_empty() {
+                continue;
+            }
+            let port = named(ports, port_name).ok_or(INVALID_SLICE)?;
+            if port["protocol"] != "UDP" || port["port"] != listener {
+                return Err(INVALID_SLICE);
+            }
+            for endpoint in endpoints {
                 let conditions = &endpoint["conditions"];
                 if conditions["ready"] == false {
                     continue;
@@ -288,17 +308,27 @@ impl Objects {
                     || target["namespace"] != ROUTER
                     || target["kind"] != "Pod"
                     || !names.insert(pod)
-                    || !relays.insert(uid.to_owned())
+                    || !uids.insert(uid)
                     || !addresses.insert(ip)
                 {
                     return Err(INVALID_SLICE);
                 }
+                relays.insert(Relay {
+                    uid: uid.into(),
+                    name: pod.into(),
+                    ip,
+                });
             }
         }
-        if relays.is_empty() {
-            return Err("no ready relay endpoints");
-        }
         Ok(relays)
+    }
+}
+
+fn slice_entries<'a>(slice: &'a Value, key: &str) -> Result<&'a [Value], &'static str> {
+    match slice.get(key) {
+        Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(entries)) => Ok(entries),
+        _ => Err(INVALID_SLICE),
     }
 }
 

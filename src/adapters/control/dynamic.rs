@@ -1,0 +1,208 @@
+use super::{
+    Health, IntoResponse, Json, Kubernetes, Method, Registry, Request, Response, SocketAddr,
+    StatusCode, TcpListener, TlsAcceptor, acceptor, credential, env, operations::single,
+    read_status, serve_tls,
+};
+use crate::{
+    adapters::kubernetes::routes::{Approved, DiscoveryError, View},
+    domain::delivery::{Delivery, Entry, MAX_LISTENERS, Relay},
+};
+use axum::body::{Body, to_bytes};
+use serde::Deserialize;
+use serde_json::json;
+use std::{sync::Arc, time::Instant};
+use tokio::sync::Mutex;
+
+const ROUTES: &str = "/internal/relay/routes";
+
+pub(super) struct Dynamic {
+    kube: Kubernetes,
+    registry: Registry,
+    approved: Approved,
+    delivery: Mutex<Delivery>,
+    refresh: Mutex<()>,
+    address: SocketAddr,
+    tls: TlsAcceptor,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    receipt: String,
+}
+
+impl Dynamic {
+    pub(super) fn load(kube: Kubernetes, registry: Registry) -> Result<Self, String> {
+        let approved = Approved::parse(&credential("ROUTER_DYNAMIC_ORIGINS_FILE")?)?;
+        let address = env::var("ROUTER_RELAY_CONTROL_LISTEN")
+            .map_err(|_| "missing ROUTER_RELAY_CONTROL_LISTEN")?
+            .parse()
+            .map_err(|_| "invalid ROUTER_RELAY_CONTROL_LISTEN")?;
+        let tls = acceptor(
+            &credential("ROUTER_CONTROL_TLS_CERT_FILE")?,
+            &credential("ROUTER_CONTROL_TLS_KEY_FILE")?,
+            &credential("ROUTER_RELAY_CLIENT_CA_FILE")?,
+        )?;
+        Ok(Self {
+            kube,
+            registry,
+            approved,
+            delivery: Mutex::default(),
+            refresh: Mutex::default(),
+            address,
+            tls,
+        })
+    }
+
+    pub(super) async fn serve(self: Arc<Self>) -> std::io::Result<()> {
+        let listener = TcpListener::bind(self.address).await?;
+        serve_tls(listener, self.tls.clone(), move |request, peer| {
+            let controller = self.clone();
+            async move {
+                let mut response = controller
+                    .handle(request.map(Body::new), peer)
+                    .await
+                    .unwrap_or_else(IntoResponse::into_response);
+                response
+                    .headers_mut()
+                    .insert("cache-control", "no-store".parse().unwrap());
+                response
+            }
+        })
+        .await
+    }
+
+    async fn handle(
+        &self,
+        request: Request<Body>,
+        peer: SocketAddr,
+    ) -> Result<Response, StatusCode> {
+        let SocketAddr::V4(peer) = peer else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        let relay = Relay {
+            name: single(request.headers(), "x-astro-relay-pod-name")
+                .ok_or(StatusCode::FORBIDDEN)?
+                .into(),
+            uid: single(request.headers(), "x-astro-relay-pod-uid")
+                .ok_or(StatusCode::FORBIDDEN)?
+                .into(),
+            ip: *peer.ip(),
+        };
+        if !self
+            .kube
+            .authentic_relay(&relay)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if request.uri().query().is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let path = request.uri().path();
+        if request.method() == Method::GET && path == ROUTES {
+            // Serialize refreshes, so a slow older read cannot replace a newer table.
+            let _guard = self.refresh.lock().await;
+            let entries = self
+                .entries()
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let snapshot = self
+                .delivery
+                .lock()
+                .await
+                .issue(entries, &relay, Instant::now());
+            return Ok(Json(snapshot).into_response());
+        }
+        let id = path
+            .strip_prefix(ROUTES)
+            .and_then(|p| p.strip_prefix('/'))
+            .and_then(|p| p.strip_suffix("/ack"))
+            .ok_or(StatusCode::NOT_FOUND)?
+            .to_owned();
+        if request.method() != Method::POST {
+            return Err(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        let bytes = to_bytes(request.into_body(), 512)
+            .await
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let receipt: Receipt =
+            serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+        if !self
+            .delivery
+            .lock()
+            .await
+            .ack(&relay, &id, &receipt.receipt, Instant::now())
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
+
+    async fn entries(&self) -> Result<Vec<Entry>, DiscoveryError> {
+        let inventory = self.kube.inventory(&self.registry).await?;
+        let mut entries = Vec::new();
+        for (id, slot) in inventory.assignments() {
+            match self
+                .kube
+                .route_view(&self.registry, &self.approved, id, Some(slot))
+                .await
+            {
+                Ok(view) => entries.push(view.entry),
+                Err(DiscoveryError::Missing | DiscoveryError::Rejected(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        if entries.len() + self.registry.servers().len() > MAX_LISTENERS {
+            return Err(DiscoveryError::Unavailable);
+        }
+        entries.sort_by_key(|entry| entry.route.listener_port);
+        Ok(entries)
+    }
+
+    async fn inspect(&self, id: &str) -> Result<View, DiscoveryError> {
+        let inventory = self.kube.inventory(&self.registry).await?;
+        let slot = inventory
+            .assignments()
+            .find(|(server, _)| *server == id)
+            .map(|(_, slot)| slot);
+        self.kube
+            .route_view(&self.registry, &self.approved, id, slot)
+            .await
+    }
+
+    async fn installed(&self, entry: &Entry) -> bool {
+        self.delivery.lock().await.installed(entry, Instant::now())
+    }
+
+    pub(super) async fn status(
+        &self,
+        id: &str,
+        checker: &impl Health,
+    ) -> Result<Response, StatusCode> {
+        let view = match self.inspect(id).await {
+            Ok(view) => view,
+            Err(DiscoveryError::Missing) => return Err(StatusCode::NOT_FOUND),
+            Err(DiscoveryError::Unavailable) => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            Err(DiscoveryError::Rejected(uid)) => {
+                let result = json!({
+                    "server_id":id, "registration_uid":uid, "observed_state":"unknown",
+                    "route":{"state":"rejected"}
+                });
+                return Ok(Json(result).into_response());
+            }
+        };
+        let status = read_status(&view.server, &self.kube, checker)
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut body = json!(status);
+        body["registration_uid"] = json!(view.entry.route.registration_uid);
+        body["route"] = if self.installed(&view.entry).await {
+            json!({"state":"installed","revision":view.entry.route.route_revision})
+        } else {
+            json!({"state":"pending"})
+        };
+        Ok(Json(body).into_response())
+    }
+}

@@ -14,7 +14,7 @@ pub enum Policy {
     OnDemand,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
     pub server_id: String,
@@ -29,6 +29,7 @@ fn default_game_service_port() -> u16 {
     8777
 }
 
+#[derive(Clone)]
 pub struct Registry(HashMap<String, Server>);
 
 impl Registry {

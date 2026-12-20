@@ -53,6 +53,33 @@ fn checks_the_shared_preflight_fixture_without_reported_installation() {
     );
     objects.slices["items"][0]["endpoints"][0]["conditions"]["ready"] = json!(false);
     assert!(inspect(&objects).is_err());
+    assert!(
+        objects
+            .candidate(&registry(), ID, ORIGIN, PORT)
+            .unwrap()
+            .targets
+            .is_empty()
+    );
+}
+
+#[test]
+fn empty_controller_slices_keep_bootstrap_pending_without_relaxing_ownership_or_ports() {
+    let mut objects = shared_fixture();
+    let candidate = |objects: &Objects| objects.candidate(&registry(), ID, ORIGIN, PORT);
+    for empty in [Value::Null, json!([])] {
+        let slice = &mut objects.slices["items"][0];
+        slice["ports"] = empty.clone();
+        slice["endpoints"] = empty;
+        assert!(candidate(&objects).unwrap().targets.is_empty());
+        assert!(inspect(&objects).is_err());
+    }
+    objects.slices["items"][0]["metadata"]["ownerReferences"][0]["uid"] = json!("stale");
+    assert!(candidate(&objects).is_err());
+    objects = shared_fixture();
+    objects.slices["items"][0]["ports"] = Value::Null;
+    assert!(candidate(&objects).is_err());
+    objects.slices["items"] = json!([]);
+    assert!(candidate(&objects).unwrap().targets.is_empty());
 }
 
 #[test]

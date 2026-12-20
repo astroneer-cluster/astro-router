@@ -8,9 +8,12 @@ use serde_json::Value;
 
 use super::{API, Kubernetes, set_url, token};
 use crate::adapters::registered_servers;
+use crate::domain::delivery::Relay;
 use crate::domain::{registry::Registry, reservations::valid_origin_name, valid_server_id};
 
+mod live;
 mod validation;
+pub use live::{Approved, DiscoveryError, View};
 
 const UID_LABEL: &str = "games.astroneer-cluster.github.io/registration-uid";
 const GROUP: &str = "games.astroneer-cluster.github.io/v1alpha1";
@@ -22,6 +25,8 @@ struct Observation {
     server_id: String,
     route_revision: String,
     relay_pod_uids: BTreeSet<String>,
+    #[serde(skip)]
+    targets: BTreeSet<Relay>,
     #[serde(skip)]
     versions: BTreeMap<String, (String, String)>,
 }
