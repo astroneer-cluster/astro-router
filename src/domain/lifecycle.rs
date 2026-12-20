@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::registry::Policy;
+pub mod provisioning;
 
 const MAX_ASSOCIATIONS: usize = 512;
 const RETENTION: i64 = 24 * 60 * 60;
@@ -50,6 +51,8 @@ struct Request {
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 struct Record {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    initial: bool,
     operation: Operation,
     requests: Vec<Request>,
     deadline: i64,
@@ -142,8 +145,9 @@ impl State {
 
     pub fn expire(&mut self, now: i64) {
         self.operations.retain(|r| {
-            r.completed_at
-                .is_none_or(|at| now.saturating_sub(at) < RETENTION)
+            r.initial
+                || r.completed_at
+                    .is_none_or(|at| now.saturating_sub(at) < RETENTION)
         });
     }
 
@@ -217,6 +221,7 @@ impl State {
             reason: None,
         };
         self.operations.push(Record {
+            initial: false,
             operation: operation.clone(),
             requests: vec![request],
             deadline: now + seconds,

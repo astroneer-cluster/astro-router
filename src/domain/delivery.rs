@@ -132,6 +132,21 @@ impl Delivery {
                 .iter()
                 .all(|relay| self.applied.get(relay).is_some_and(|expiry| *expiry > now))
     }
+
+    pub fn evidence<'a>(
+        &'a self,
+        entry: &'a Entry,
+        now: Instant,
+    ) -> Option<(&'a str, Vec<&'a str>)> {
+        self.installed(entry, now).then(|| {
+            let uids = entry
+                .targets
+                .iter()
+                .map(|relay| relay.uid.as_str())
+                .collect();
+            (self.id.as_str(), uids)
+        })
+    }
 }
 
 #[cfg(test)]

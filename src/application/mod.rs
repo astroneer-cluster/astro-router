@@ -32,9 +32,11 @@ pub struct ServerStatus<'a> {
     server_id: &'a str,
     policy: Policy,
     desired_state: &'static str,
-    observed_state: &'static str,
+    pub(crate) observed_state: &'static str,
     reason: &'static str,
     checked_at: Option<String>,
+    #[serde(skip)]
+    pub(crate) ready_instance: Option<GameInstance>,
 }
 
 pub async fn read_status<'a>(
@@ -49,6 +51,7 @@ pub async fn read_status<'a>(
         observed_state,
         reason,
         checked_at,
+        ready_instance: None,
     };
     let mut workload = workloads.read(server).await?;
     let mut sample = None;
@@ -79,7 +82,11 @@ pub async fn read_status<'a>(
         Observation::Unhealthy => ("degraded", "unhealthy"),
         Observation::Ready => ("ready", "ready"),
     };
-    Ok(result("running", state, reason, status.checked_at()))
+    let mut response = result("running", state, reason, status.checked_at());
+    if state == "ready" {
+        response.ready_instance = Some(instance);
+    }
+    Ok(response)
 }
 
 #[cfg(test)]

@@ -153,6 +153,7 @@ struct Control<W, C> {
     workloads: W,
     checker: C,
     lifecycle: HashMap<String, Lifecycle>,
+    lifecycle_enabled: bool,
     dynamic: Option<Arc<Dynamic>>,
 }
 
@@ -169,12 +170,13 @@ impl<W: Platform, C: Health> Control<W, C> {
             workloads,
             checker,
             lifecycle,
+            lifecycle_enabled: enabled,
             dynamic: None,
         }
     }
 
-    async fn handle(&self, req: Request<impl Body>) -> Response {
-        if !self.lifecycle.is_empty()
+    async fn handle(&self, req: Request<axum::body::Body>) -> Response {
+        if self.lifecycle_enabled
             && (req.uri().path().starts_with("/operations/")
                 || req
                     .uri()
@@ -249,9 +251,20 @@ async fn serve(
             }
         });
     }
+    if control.lifecycle_enabled
+        && let Some(dynamic) = control.dynamic.clone()
+    {
+        let app = control.clone();
+        workers.spawn(async move {
+            loop {
+                dynamic.reconcile(&app.checker).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
     let api = serve_tls(listener, tls, move |request, _| {
         let app = control.clone();
-        async move { app.handle(request).await }
+        async move { app.handle(request.map(axum::body::Body::new)).await }
     });
     tokio::select! {
         Some(_) = workers.join_next(), if !workers.is_empty() => Err(std::io::Error::other("lifecycle worker stopped")),

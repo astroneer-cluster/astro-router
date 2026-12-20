@@ -44,6 +44,11 @@ fn only_all_current_relays_with_live_single_use_receipts_install_a_route() {
     assert_eq!(snapshot.snapshot_id, other.snapshot_id);
     assert!(state.ack(&b, &other.snapshot_id, &other.receipt, now));
     assert!(state.installed(&entry, now));
+    assert_eq!(
+        state.evidence(&entry, now),
+        Some((snapshot.snapshot_id.as_str(), vec!["a", "b"]))
+    );
+    assert!(state.evidence(&entry, now + TTL).is_none());
     assert!(!Delivery::default().installed(&entry, now));
     assert!(!state.installed(&entry, now + TTL));
     assert!(!state.installed(&entry, now + TTL - REQUEST_TIMEOUT));

@@ -17,7 +17,11 @@ fn load_state(id: &str, cm: &Value) -> Result<State, Unavailable> {
     state.valid_for(id).then_some(state).ok_or(Unavailable)
 }
 
-fn scale_body(id: &str, set: &Value, action: Action) -> Result<Option<Value>, Unavailable> {
+pub(super) fn scale_body(
+    id: &str,
+    set: &Value,
+    action: Action,
+) -> Result<Option<Value>, Unavailable> {
     let resource_version = version(set, "astro-servers", id)?;
     let policy = &set["spec"]["persistentVolumeClaimRetentionPolicy"];
     // Kubernetes defaults both settings to Retain when omitted.

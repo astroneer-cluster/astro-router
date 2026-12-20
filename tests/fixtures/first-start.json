@@ -1,0 +1,63 @@
+{
+  "registration": {
+    "apiVersion": "games.astroneer-cluster.github.io/v1alpha1",
+    "kind": "AstroneerServer",
+    "metadata": {
+      "name": "contract-test",
+      "namespace": "astro-servers",
+      "uid": "84c0d959-a65d-40cd-bbc1-947991ebc532",
+      "resourceVersion": "101"
+    },
+    "spec": {
+      "serverId": "contract-test",
+      "creator": "test-operator",
+      "idempotencyKeyDigest": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+      "templateRevision": "playit-v2-1",
+      "operationId": "api-f518c362-86c9-441c-9c7b-46fc681a7fd5",
+      "acceptedAt": "2026-12-19T12:00:00Z"
+    },
+    "status": {
+      "state": "running",
+      "stage": "start_server",
+      "deadline": "2026-12-19T12:15:00Z",
+      "endpoint": {
+        "ipv4": "192.0.2.3",
+        "port": 35769
+      },
+      "routeRevision": "sha256:58996174fa49988129b2eea84abb7183d2a5d6d31a5da8612d04ed2473145c8a",
+      "resourcesPrepared": true,
+      "externalJoin": "unverified",
+      "startupOperationId": "router-9187b569-d8a9-443e-b811-cef0a63a40d9"
+    }
+  },
+  "slotId": "slot-03",
+  "idempotencyKey": "provision-start:api-f518c362-86c9-441c-9c7b-46fc681a7fd5",
+  "relayPodUids": [
+    "54ee72d1-3640-4a48-9082-000000000008",
+    "54ee72d1-3640-4a48-9082-000000000009"
+  ],
+  "claimUid": "54ee72d1-3640-4a48-9082-000000000010",
+  "gamePodUids": [
+    "54ee72d1-3640-4a48-9082-000000000011",
+    "54ee72d1-3640-4a48-9082-000000000012"
+  ],
+  "observations": [
+    {
+      "acknowledged": [
+        "54ee72d1-3640-4a48-9082-000000000008"
+      ],
+      "state": "pending"
+    },
+    {
+      "acknowledged": [
+        "54ee72d1-3640-4a48-9082-000000000008",
+        "54ee72d1-3640-4a48-9082-000000000009"
+      ],
+      "state": "installed"
+    },
+    {
+      "acknowledged": [],
+      "state": "pending"
+    }
+  ]
+}

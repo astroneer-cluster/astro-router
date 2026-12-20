@@ -12,8 +12,8 @@ const MAX_SAMPLE_AGE_MS: u64 = 30_000;
 #[derive(PartialEq, Eq)]
 pub struct GameInstance {
     server_id: String,
-    pod_uid: String,
-    game_started_at: DateTime<FixedOffset>,
+    pub(crate) pod_uid: String,
+    pub(crate) game_started_at: DateTime<FixedOffset>,
 }
 
 impl GameInstance {

@@ -27,7 +27,7 @@ pub trait Platform: Workloads {
     ) -> impl Future<Output = Result<(), Unavailable>> + Send;
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
