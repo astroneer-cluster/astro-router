@@ -89,3 +89,7 @@ docker run --rm astro-router:local --help
 ```
 
 Follow the test and design guidelines in [AGENTS.md](AGENTS.md). The `astroneeer-cluster` repository owns shared service contracts and K3s deployment configuration.
+
+## Contributing and license
+
+See [Contributing](CONTRIBUTING.md) for local checks and the review process. This project uses the [MIT license](LICENSE).
