@@ -225,3 +225,11 @@ The API stores the first operation ID in `status.startupOperationId`. Compare th
 ## Source boundaries and verification
 
 The planned `domain` handles state transitions and route validation, `application` holds start, stop, and reconciliation use cases, and `adapters` implements Kubernetes and checker clients and UDP forwarding. Verify the readiness check against matching, stale, incomplete, and replaced game instances. Test state transitions, idempotency, StatefulSet permissions, and port preservation on the UDP round trip. For dynamic routes, include concurrent registrations, stale relay acknowledgements, controller leader changes, and launcher UDP probes before checker readiness. Confirm that an invalid reservation or missing backend cannot send a datagram to another world.
+
+## Image publication
+
+Publish `ghcr.io/astroneer-cluster/astro-router` through GitHub Actions from this repository. Pull requests to main and pushes to main run Rust checks and native Linux amd64 and arm64 image builds without publishing. Run the container's `--help` entry point and check the service identity.
+
+A version tag such as `v0.1.0` on reviewed main history publishes that tag after both smoke tests and Rust checks pass. A manual build on main may publish `sha-<full commit>` for an image-only request. Verify the index digest, both platforms and their source revisions. Preserve existing version tags on retry and fail on conflicts or indeterminate registry errors. Report anonymous pull access separately.
+
+For a release, publish English GitHub Release notes after image verification. Include operator-facing changes, tagged and digest-pinned pulls, source and verification links, and remaining limitations. Resume partial releases without duplicating or overwriting published artifacts. Publication does not deploy workloads.
