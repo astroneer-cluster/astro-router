@@ -38,6 +38,8 @@ Use the [Astroneer Cluster board](https://github.com/orgs/astroneer-cluster/proj
 
 See `docs/PRD.md` for service requirements and `docs/SPEC.md` for contracts. When working in the parent workspace, also consult its `AGENTS.md` and `../astroneeer-cluster/docs/SPEC.md`.
 
+For a router release, Docker image publication or English release notes, use the [astro-router release skill](.agents/skills/astro-router-release/SKILL.md). The controller and UDP relay share one image.
+
 For assignments from the orchestrator involving server lifecycle or UDP routing, update this directory's source, tests, and documentation. Tell the orchestrator about any changes needed to checker readiness, the management API, Kubernetes ports, or RBAC. Report changed files, control and UDP behavior, and the failure and startup scenarios you verified.
 
 - Use TDD. Start with tests for state transitions, duplicate starts, recovery after restart, and UDP destination and response socket selection.
