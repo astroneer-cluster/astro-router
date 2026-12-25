@@ -127,6 +127,24 @@ The first increment exposes this check through `astro-router check-readiness <se
 
 The routing table uses the external `IP:port` or the unique relay listener port that the load balancer maps it to. Two DNS names pointing to the same IP and `8777/UDP` are indistinguishable to the router. With different destination IPs, both servers can use public `8777/UDP` and map it to different internal Service ports. Forward client datagrams unchanged and apply per-server and per-client flow tracking and idle limits.
 
+### Optional relay diagnostics
+
+Set `ROUTER_RELAY_STATS_ENABLED=true` on control and relay to enable authenticated reporting. The default is off. Static sites opting in need the same relay mTLS credentials, port 8445 connectivity, downward API identity, Pod IP preservation and control Pod read permission described under dynamic delivery. Counter collection is independent of route distribution and ACKs. The relay retains its existing UDP limits and has no Kubernetes token.
+
+Every ten seconds the relay sends a bounded `POST /internal/relay/stats` to the existing relay mTLS listener. Verify the live Pod identity before accepting reports. Replace the previous sample from that Pod, expire samples after 30 seconds and keep at most 16 reporting Pods. Exclude client addresses and datagram contents. Each listener tracks rejected datagrams by listener, source and global capacity, active flows and up to four recently closed flows. Each flow has an opaque local ID, datagram counts in both directions, queue drops, unsent datagrams at close and an optional termination reason. Successful sends measure local socket acceptance. A difference between received and sent counts can include queued traffic while a flow is open.
+
+Use `GET /servers/{id}/relay` on the API-only mTLS control listener with the same delegated identity headers required by lifecycle operations. Accept view or operate for exactly the selected server. Return only matching listener reports under `relays` with the relay Pod UID and sample age. Require the current installed route, revision and target Pod for dynamic reads. Return 403 for invalid delegation, 404 for an unknown server or disabled route, 503 for unavailable evidence and 200 for a fresh sample. This read does not change lifecycle state, readiness or the normal status body.
+
+The POST body is a JSON array of listener objects with a 768 KiB cap. A valid report receives 204. An oversized, malformed or over-capacity report receives 400. Control returns a per-server projection like this one.
+
+```json
+{"server_id":"factory","relays":[{"relay_pod_uid":"pod-1","age_ms":32,"listener":{"server_id":"factory","listener_port":18777,"route_revision":null,"limit_drops":{"listener":0,"source":0,"global":0},"flows":[{"id":1,"from_client":24,"to_game":22,"from_game":10,"to_client":10,"queue_full":1,"unsent":1,"closed":"send_game"}]}}]}
+```
+
+`closed` is null while active. On termination it records `idle`, `disconnected`, `resolve`, `connect`, `send_game`, `receive_game` or `send_client`. Add `queue_full` and `unsent` to count drops within the flow. Limit drops happen before a flow opens. IDs restart with a new listener. `age_ms` measures elapsed time since control accepted the report. Reporting delays or high session turnover can leave gaps between samples.
+
+Verify isolated UDP request and response attribution, capacity and failure counts, expiry, retention, malformed inputs, authorization, cross-world isolation and unchanged routing. Test both native image architectures in CI.
+
 ### Static relay
 
 Run `astro-router relay` with `ROUTER_REGISTRY_FILE`. In the default `listener` mode, bind each registered `listener_port` on the IPv4 wildcard address. The ingress load balancer maps each public endpoint to its dedicated listener port. Set `ROUTER_RELAY_BIND_MODE=endpoint` to bind the registered IPv4 `endpoint` directly when the relay host owns each address. Replies use the same listener socket that received the datagram. Open all configured listeners before forwarding any traffic. Reject empty registries or registries with more than 128 listeners.

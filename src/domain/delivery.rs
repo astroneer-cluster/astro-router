@@ -33,6 +33,14 @@ pub(crate) fn valid_direct_ip(ip: Ipv4Addr) -> bool {
     !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_broadcast()
 }
 
+pub(super) fn valid_revision(revision: &str) -> bool {
+    revision.strip_prefix("sha256:").is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
 pub fn valid_routes(routes: &[Route], registry: &Registry) -> bool {
     if registry.servers().len() + routes.len() > MAX_LISTENERS {
         return false;
@@ -47,11 +55,7 @@ pub fn valid_routes(routes: &[Route], registry: &Registry) -> bool {
             && servers.insert(&r.server_id)
             && !r.registration_uid.is_empty()
             && uids.insert(&r.registration_uid)
-            && r.route_revision.strip_prefix("sha256:").is_some_and(|s| {
-                s.len() == 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            })
+            && valid_revision(&r.route_revision)
             && r.listener_port != 0
             && r.game_service_port != 0
             && match r.direct_ipv4 {

@@ -23,6 +23,12 @@ pub(super) struct Dynamic {
     delivery: Mutex<Delivery>,
     refresh: Mutex<()>,
     commands: Mutex<()>,
+}
+
+pub(super) struct RelayApi {
+    kube: Kubernetes,
+    dynamic: Option<Arc<Dynamic>>,
+    reports: Option<super::SharedReports>,
     address: SocketAddr,
     tls: TlsAcceptor,
 }
@@ -36,6 +42,23 @@ struct Receipt {
 impl Dynamic {
     pub(super) fn load(kube: Kubernetes, registry: Registry) -> Result<Self, String> {
         let approved = Approved::parse(&credential("ROUTER_DYNAMIC_ORIGINS_FILE")?)?;
+        Ok(Self {
+            kube,
+            registry,
+            approved,
+            delivery: Mutex::default(),
+            refresh: Mutex::default(),
+            commands: Mutex::default(),
+        })
+    }
+}
+
+impl RelayApi {
+    pub(super) fn load(
+        kube: Kubernetes,
+        dynamic: Option<Arc<Dynamic>>,
+        reports: Option<super::SharedReports>,
+    ) -> Result<Self, String> {
         let address = env::var("ROUTER_RELAY_CONTROL_LISTEN")
             .map_err(|_| "missing ROUTER_RELAY_CONTROL_LISTEN")?
             .parse()
@@ -47,11 +70,8 @@ impl Dynamic {
         )?;
         Ok(Self {
             kube,
-            registry,
-            approved,
-            delivery: Mutex::default(),
-            refresh: Mutex::default(),
-            commands: Mutex::default(),
+            dynamic,
+            reports,
             address,
             tls,
         })
@@ -103,6 +123,30 @@ impl Dynamic {
         if request.uri().query().is_some() {
             return Err(StatusCode::BAD_REQUEST);
         }
+        if request.uri().path() == "/internal/relay/stats" {
+            let reports = self.reports.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+            if request.method() != Method::POST {
+                return Err(StatusCode::METHOD_NOT_ALLOWED);
+            }
+            let bytes = to_bytes(request.into_body(), 768 * 1024)
+                .await
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+            let listeners = serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+            if !reports.lock().await.store(relay, listeners, Instant::now()) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        self.dynamic
+            .as_ref()
+            .ok_or(StatusCode::NOT_FOUND)?
+            .routes(request, relay)
+            .await
+    }
+}
+
+impl Dynamic {
+    async fn routes(&self, request: Request<Body>, relay: Relay) -> Result<Response, StatusCode> {
         let path = request.uri().path();
         if request.method() == Method::GET && path == ROUTES {
             // Serialize refreshes, so a slow older read cannot replace a newer table.
@@ -177,6 +221,17 @@ impl Dynamic {
 
     async fn installed(&self, entry: &Entry) -> bool {
         self.delivery.lock().await.installed(entry, Instant::now())
+    }
+
+    pub(super) async fn installed_entry(&self, id: &str) -> Result<Entry, StatusCode> {
+        let view = self.inspect(id).await.map_err(|err| match err {
+            DiscoveryError::Missing => StatusCode::NOT_FOUND,
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        })?;
+        if !self.installed(&view.entry).await {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(view.entry)
     }
 
     pub(super) async fn status(

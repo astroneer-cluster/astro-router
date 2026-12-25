@@ -1,5 +1,76 @@
 use super::*;
 
+#[test]
+fn saturated_queue_counts_a_drop_and_closed_queue_reopens_the_flow() {
+    let listeners = stats::Listeners::default();
+    let listener = listeners.listen("factory", 18777, None);
+    let (sender, receiver) = mpsc::channel(1);
+    let client = ClientQueue {
+        sender,
+        packets: Some(listener.open()),
+    };
+    assert!(client.handle_packet(b"queued"));
+    assert!(client.handle_packet(b"full"));
+    drop(receiver);
+    assert!(!client.handle_packet(b"new flow"));
+    let sample = &listeners.snapshot()[0].flows[0];
+    assert_eq!(
+        (sample.from_client, sample.queue_full, sample.unsent),
+        (3, 1, 0)
+    );
+}
+
+#[tokio::test]
+async fn reports_flow_directions_capacity_and_expiry_without_client_addresses() {
+    let ip = Ipv4Addr::LOCALHOST;
+    let listener = bind(ip, 0).await;
+    let address = listener.local_addr().unwrap();
+    let backend = bind(ip, 0).await;
+    let first = bind(ip, 0).await;
+    let second = bind(ip, 0).await;
+    let listeners = stats::Listeners::default();
+    let mut game = target(&backend);
+    game.stats = Some(listeners.listen("factory", address.port(), None));
+    let limits = FlowLimits {
+        per_source: 1,
+        idle: Duration::from_millis(300),
+        ..FlowLimits::default()
+    };
+    let permits = limits.global.clone();
+    let serving = tokio::spawn(forward(listener, game, limits));
+    round_trip(&first, address, &backend, b"packet", b"reply").await;
+    second.send_to(b"rejected", address).await.unwrap();
+    timeout(Duration::from_secs(3), async {
+        while permits.available_permits() != 1024 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let report = listeners.snapshot();
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0].limit_drops.source, 1);
+    assert_eq!(report[0].flows.len(), 1);
+    let flow = &report[0].flows[0];
+    assert_eq!(
+        (
+            flow.from_client,
+            flow.to_game,
+            flow.from_game,
+            flow.to_client
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(flow.unsent, 0);
+    assert_eq!(flow.closed, Some(Closed::Idle));
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(!json.contains("127.0.0.1"));
+    assert!(!json.contains("packet"));
+    serving.abort();
+    let _ = serving.await;
+    assert!(listeners.snapshot().is_empty());
+}
+
 pub(super) async fn bind(ip: Ipv4Addr, port: u16) -> UdpSocket {
     UdpSocket::bind((ip, port)).await.unwrap()
 }
@@ -9,6 +80,7 @@ pub(super) fn target(socket: &UdpSocket) -> Target {
     Target {
         host: address.ip().to_string(),
         port: address.port(),
+        stats: None,
     }
 }
 

@@ -16,7 +16,7 @@ use uuid::Uuid;
 const URL: &str = "https://astro-router-control.astro-router.svc:8445/internal/relay/routes";
 const INTERVAL: Duration = Duration::from_secs(2);
 
-fn client() -> Result<Client, String> {
+pub(super) fn client() -> Result<Client, String> {
     let ca = credential("ROUTER_RELAY_SERVER_CA_FILE")?;
     let mut pem = credential("ROUTER_RELAY_CLIENT_CERT_FILE")?;
     pem.push(b'\n');
@@ -52,6 +52,7 @@ struct Bound {
 
 #[derive(Default)]
 struct Active {
+    stats: Option<super::stats::Listeners>,
     listeners: BTreeMap<u16, Bound>,
     ready: JoinSet<io::Result<()>>,
 }
@@ -93,6 +94,13 @@ impl Active {
             let target = Target {
                 host: format!("{}-game.astro-servers.svc", route.server_id),
                 port: route.game_service_port,
+                stats: self.stats.as_ref().map(|listeners| {
+                    listeners.listen(
+                        &route.server_id,
+                        route.listener_port,
+                        Some(route.route_revision.clone()),
+                    )
+                }),
             };
             let mut worker = JoinSet::new();
             worker.spawn(forward(socket, target, limits.clone()));
@@ -172,9 +180,16 @@ async fn refresh(
     Err(())
 }
 
-pub(super) async fn run(registry: &Registry, limits: FlowLimits) -> Result<(), String> {
+pub(super) async fn run(
+    registry: &Registry,
+    limits: FlowLimits,
+    stats: Option<super::stats::Listeners>,
+) -> Result<(), String> {
     let client = client()?;
-    let mut active = Active::default();
+    let mut active = Active {
+        stats,
+        ..Active::default()
+    };
     let mut expiry = Instant::now() + TTL;
     loop {
         match timeout_at(expiry, refresh(&client, registry, &limits, &mut active)).await {
