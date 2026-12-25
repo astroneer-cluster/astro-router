@@ -1,5 +1,13 @@
 # astro-router
 
+[![Image build](https://github.com/astroneer-cluster/astro-router/actions/workflows/image.yml/badge.svg?branch=main)](https://github.com/astroneer-cluster/astro-router/actions/workflows/image.yml)
+[![Release](https://img.shields.io/github/v/release/astroneer-cluster/astro-router)](https://github.com/astroneer-cluster/astro-router/releases)
+[![Docker image](https://img.shields.io/badge/GHCR-astro--router-2496ED?logo=docker&logoColor=white)](https://github.com/astroneer-cluster/astro-router/pkgs/container/astro-router)
+[![Platforms](https://img.shields.io/badge/platforms-linux%2Famd64%20%7C%20linux%2Farm64-555)](https://github.com/astroneer-cluster/astro-router/pkgs/container/astro-router)
+[![GitHub issues](https://img.shields.io/github/issues/astroneer-cluster/astro-router)](https://github.com/astroneer-cluster/astro-router/issues)
+[![License](https://img.shields.io/github/license/astroneer-cluster/astro-router)](https://github.com/astroneer-cluster/astro-router/blob/main/LICENSE)
+[![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/smallmiro)
+
 A Rust service for Astroneer server management in K3s and Kubernetes. The control process reports registered game state over internal HTTPS. The CLI checks one running game against its authenticated checker.
 
 ## Read registered server status
