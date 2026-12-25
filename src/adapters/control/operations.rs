@@ -4,6 +4,7 @@ use super::{
 use crate::{
     application::lifecycle::SubmissionError,
     domain::lifecycle::{Action, valid_actor, valid_operation_id},
+    domain::traffic::Scope,
 };
 use axum::http::HeaderMap;
 
@@ -59,6 +60,33 @@ impl<W: Platform, C: Health> Control<W, C> {
             .ok_or(StatusCode::NOT_FOUND)?;
         if id != target {
             return Err(StatusCode::NOT_FOUND);
+        }
+        if verb == "relay" {
+            let reports = self.reports.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+            if request.method != Method::GET {
+                return Err(StatusCode::METHOD_NOT_ALLOWED);
+            }
+            if request.uri.query().is_some() || !body.is_end_stream() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let entry;
+            let scope = if let Some(server) = self.registry.get(id) {
+                Scope::Static(id, server.listener_port)
+            } else {
+                entry = self
+                    .dynamic
+                    .as_ref()
+                    .ok_or(StatusCode::NOT_FOUND)?
+                    .installed_entry(id)
+                    .await?;
+                Scope::Dynamic(&entry)
+            };
+            let reports = reports.lock().await;
+            let relays = reports.samples(scope, std::time::Instant::now());
+            if relays.is_empty() {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            return Ok(Json(serde_json::json!({"server_id":id, "relays":relays})).into_response());
         }
         let action = match verb {
             "start" => Action::Start,

@@ -25,11 +25,14 @@ use crate::{
         read_status,
     },
     domain::registry::Registry,
+    domain::traffic::Reports,
 };
 
 mod dynamic;
 mod operations;
-use dynamic::Dynamic;
+use dynamic::{Dynamic, RelayApi};
+
+type SharedReports = Arc<tokio::sync::Mutex<Reports>>;
 
 const MAX_CONNECTIONS: usize = 64;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -93,17 +96,22 @@ pub async fn run() -> Result<(), String> {
         .then(|| Dynamic::load(kube.clone(), registry.clone()))
         .transpose()?
         .map(Arc::new);
+    let reports = enabled("ROUTER_RELAY_STATS_ENABLED")?.then(SharedReports::default);
+    let relay_api = (dynamic.is_some() || reports.is_some())
+        .then(|| RelayApi::load(kube.clone(), dynamic.clone(), reports.clone()))
+        .transpose()?;
     let mut control = Control::new(registry, kube, checker, lifecycle);
-    control.dynamic = dynamic.clone();
+    control.dynamic = dynamic;
+    control.reports = reports;
     let listener = TcpListener::bind(address)
         .await
         .map_err(|e| format!("cannot bind control listener ({e})"))?;
     let serving = async {
         let mut api = std::pin::pin!(serve(listener, tls, control));
-        if let Some(dynamic) = dynamic {
+        if let Some(relay_api) = relay_api {
             tokio::select! {
                 result = &mut api => result,
-                result = dynamic.serve() => result,
+                result = Arc::new(relay_api).serve() => result,
             }
         } else {
             api.await
@@ -155,6 +163,7 @@ struct Control<W, C> {
     lifecycle: HashMap<String, Lifecycle>,
     lifecycle_enabled: bool,
     dynamic: Option<Arc<Dynamic>>,
+    reports: Option<SharedReports>,
 }
 
 impl<W: Platform, C: Health> Control<W, C> {
@@ -172,17 +181,22 @@ impl<W: Platform, C: Health> Control<W, C> {
             lifecycle,
             lifecycle_enabled: enabled,
             dynamic: None,
+            reports: None,
         }
     }
 
     async fn handle(&self, req: Request<axum::body::Body>) -> Response {
-        if self.lifecycle_enabled
-            && (req.uri().path().starts_with("/operations/")
-                || req
-                    .uri()
-                    .path()
-                    .strip_prefix("/servers/")
-                    .is_some_and(|path| path.contains('/')))
+        let relay_read = self.reports.is_some()
+            && req.uri().path().starts_with("/servers/")
+            && req.uri().path().ends_with("/relay");
+        if relay_read
+            || (self.lifecycle_enabled
+                && (req.uri().path().starts_with("/operations/")
+                    || req
+                        .uri()
+                        .path()
+                        .strip_prefix("/servers/")
+                        .is_some_and(|path| path.contains('/'))))
         {
             let mut response = match self.operation(req).await {
                 Ok(response) => response,

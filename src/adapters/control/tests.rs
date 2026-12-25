@@ -5,6 +5,68 @@ use crate::domain::{CheckerStatus, GameInstance, registry::Server};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use reqwest::{Certificate, Client, Identity};
 
+#[tokio::test]
+async fn relay_read_requires_delegation_and_fresh_evidence_for_one_server() {
+    use crate::domain::{delivery::Relay, traffic::Listener};
+    use axum::body::{Body, to_bytes};
+    let registry = Registry::parse(include_str!("../../../tests/fixtures/registry.json")).unwrap();
+    let mut app = Control::new(
+        registry,
+        TestCluster::default(),
+        TestCluster::default(),
+        false,
+    );
+    let request = |target: &str| {
+        Request::builder()
+            .uri("/servers/factory/relay")
+            .header("x-astro-actor", "observer")
+            .header("x-astro-permission", "view")
+            .header("x-astro-server-id", target)
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(app.handle(request("factory")).await.status(), 404);
+    let reports = SharedReports::default();
+    app.reports = Some(reports.clone());
+    assert_eq!(app.handle(request("factory")).await.status(), 503);
+    let mut invalid = request("factory");
+    invalid
+        .headers_mut()
+        .append("x-astro-permission", "operate".parse().unwrap());
+    assert_eq!(app.handle(invalid).await.status(), 403);
+    assert_eq!(app.handle(request("second")).await.status(), 404);
+    let relay = Relay {
+        name: "relay".into(),
+        uid: "pod-1".into(),
+        ip: [10, 0, 0, 1].into(),
+    };
+    let listeners = app
+        .registry
+        .servers()
+        .map(|s| Listener {
+            server_id: s.server_id.clone(),
+            listener_port: s.listener_port,
+            route_revision: None,
+            limit_drops: Default::default(),
+            flows: vec![],
+        })
+        .collect();
+    assert!(
+        reports
+            .lock()
+            .await
+            .store(relay, listeners, std::time::Instant::now())
+    );
+    let response = app.handle(request("factory")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["relays"][0]["listener"]["server_id"], "factory");
+    assert_eq!(body["relays"][0]["relay_pod_uid"], "pod-1");
+    assert!(!body.to_string().contains("second"));
+}
+
 #[test]
 fn candidate_requires_a_pod_uid_and_distinguishes_restarts_in_one_pod() {
     let pod = "22e6ab68-04bb-4db4-b689-af6a0d44b966";
