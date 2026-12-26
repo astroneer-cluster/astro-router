@@ -8,6 +8,8 @@
 | `relay` | Receives datagrams on a listener socket mapped to the assigned UDP endpoint and forwards them to the assigned game Service. Receives dynamic routes from `control` with no Kubernetes write permissions. |
 | `check-route` | Verifies a registration-owned slot offline against the static registry and the expected route revision. |
 | `check-route-resources` | Checks a prepared v2 route and its Kubernetes resources using in-cluster read permissions. |
+| `check-readiness` | Checks one current game instance against its checker. |
+| `compose-runtime` | Reads, starts or stops one registered local Compose project. |
 
 ## Control contract
 
@@ -75,7 +77,7 @@ Reconcile from the latest state on restart. Only update the registered StatefulS
 
 Use automatic recovery for `always_on`. Preserve explicit stop across process restarts. Keep `on_demand` idle until an explicit start. Bound recovery attempts and back off on transient failures. To enter maintenance, quiesce the controller and update intent to `maintenance` in the named ConfigMap. Clear it with another explicit edit to `automatic` or `stopped` before resuming normal control. Preserve the operation history when editing intent. A maintenance interruption ends an outstanding operation. Keep one writer in the standard deployment.
 
-Verify actual world saving, PVC retention and restoration separately in the [cluster lifecycle tests](https://github.com/astroneer-cluster/astroneeer-cluster/issues/4). The [shared operation contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#single-controller-lifecycle) covers API delegation and deployment.
+The [cluster lifecycle tests](https://github.com/astroneer-cluster/astroneeer-cluster/issues/4) verified world saving, PVC retention and restoration on one node. The [shared operation contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#single-controller-lifecycle) covers API delegation and deployment.
 
 ### Isolated controller failover
 
@@ -121,7 +123,7 @@ The controller reads `GET https://{server_id}-checker.astro-servers.svc:8443/sta
 
 A startup candidate must match the expected server ID and the UID of its current Pod. Require an RFC 3339 `local.probe_started_at` strictly after the game container's current `state.running.startedAt` and at or before `local.checked_at`. Accept `local.sample_age_ms` up to 30000. Also require `local.state=ready`, `local.udp_bound=true`, `local.rcon_responded=true`, and a nonblank `world.name`. Missing or invalid observations, transport failures, and stale samples keep startup unconfirmed. Before committing the transition, the controller checks that the current Pod UID and game container start time still match those used for the request.
 
-The first increment exposes this check through `astro-router check-readiness <server-id> <pod-uid> <game-started-at>`. The caller supplies values from the current Pod. The command exits successfully only when the returned observation qualifies. Configure it with `ROUTER_CHECKER_SERVER_CA_FILE`, `ROUTER_CHECKER_CLIENT_CERT_FILE`, and `ROUTER_CHECKER_CLIENT_KEY_FILE`. The controller's Kubernetes reconciliation will reuse the same check.
+Run this check by hand with `astro-router check-readiness <server-id> <pod-uid> <game-started-at>`. The caller supplies values from the current Pod. The command exits successfully only when the returned observation qualifies. Configure it with `ROUTER_CHECKER_SERVER_CA_FILE`, `ROUTER_CHECKER_CLIENT_CERT_FILE`, and `ROUTER_CHECKER_CLIENT_KEY_FILE`. The controller uses the same check for status and reconciliation.
 
 ## UDP contract
 
@@ -168,7 +170,7 @@ astro-router check-route contract-test 84c0d959-a65d-40cd-bbc1-947991ebc532 \
   sha256:58996174fa49988129b2eea84abb7183d2a5d6d31a5da8612d04ed2473145c8a
 ```
 
-This first [router #7](https://github.com/astroneer-cluster/astro-router/issues/7) increment checks the entire inventory offline. It returns exit code 2 for invalid inputs, conflicting legacy bindings, an absent registration or a stale revision. On success it prints the candidate slot, public endpoint, listener, derived game Service destination and Pod port as JSON. It reads no credentials, contacts no workloads and changes no sockets, resources or route status. Live validation and relay acknowledgements remain prerequisites for `installed`.
+This command checks the entire inventory offline. It returns exit code 2 for invalid inputs, conflicting legacy bindings, an absent registration or a stale revision. On success it prints the candidate slot, public endpoint, listener, derived game Service destination and Pod port as JSON. It reads no credentials, contacts no workloads and changes no sockets, resources or route status. Live validation and relay acknowledgements remain prerequisites for `installed`.
 
 Use the [shared reservations contract](https://github.com/astroneer-cluster/astroneeer-cluster/issues/25), [Playit port rule](https://github.com/astroneer-cluster/astroneeer-cluster/issues/28) and synthetic inventories in `tests/fixtures/`. Require a one-to-one match between static servers and legacy slots on ID, endpoint, listener and game Service port. Legacy direct game Services use port 8777. Validate all slots including free ones. Reject unknown versions, unknown fields, nulls, invalid identifiers, zero ports and duplicate slots, owners, UIDs, public tuples or listeners.
 
@@ -180,7 +182,7 @@ Compute `sha256:` followed by the lowercase SHA-256 hex digest of the UTF-8 fiel
 
 ## Dynamically provisioned servers
 
-`astro-api` creates the game resources in `astro-servers` and initially sets the StatefulSet to zero replicas. The controller has read access to the namespaced `AstroneerServer` registry, the `astro-route-reservations` ConfigMap, and the workload, PVC, and Service metadata it validates. It retains ownership of the `statefulsets/scale` writes. See the [dynamic server provisioning contract](../../astroneeer-cluster/docs/SPEC.md#dynamic-server-provisioning).
+`astro-api` creates the game resources in `astro-servers` and initially sets the StatefulSet to zero replicas. The controller has read access to the namespaced `AstroneerServer` registry, the `astro-route-reservations` ConfigMap, and the workload, PVC, and Service metadata it validates. It retains ownership of the `statefulsets/scale` writes. See the [dynamic server provisioning contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#dynamic-server-provisioning).
 
 1. Reconcile entries after `astro-api` reports `resourcesPrepared` for the current registry revision. Verify the registry UID owns the slot in the reservation record. Check the approved ingress Service and its mapping to the reserved listener. Validate the expected StatefulSet and Services in `astro-servers` and confirm the game Service selects only this server. Resolve the game and checker destinations from their approved Service names and ports. Reject arbitrary destination URLs, duplicate server IDs, duplicate public endpoints, and duplicate listener ports. Include existing static assignments when checking for conflicts.
 2. Install the route before the initial start. Expose `route.state` as `pending`, `installed`, or `rejected` through the existing `GET /servers/{id}` endpoint. Return the applied `route.revision` with `installed` only when at least one relay serves the slot and every relay eligible to receive traffic for the slot has acknowledged that revision. `installed` confirms relay configuration and does not certify an external connection.
@@ -189,7 +191,7 @@ Compute `sha256:` followed by the lowercase SHA-256 hex digest of the UTF-8 fiel
 
 ### Read-only Kubernetes route preflight
 
-Run `astro-router check-route-resources <server-id> <origin-service> <origin-port>` in a restricted in-cluster inspection Pod with the same `ROUTER_REGISTRY_FILE` as the relay. Supply the approved private origin Service name in `astro-router` and its UDP port from the installation record. This opt-in [router #7](https://github.com/astroneer-cluster/astro-router/issues/7) check covers v2 slots with an explicit origin. Use `check-route` for offline inventory checks including v1.
+Run `astro-router check-route-resources <server-id> <origin-service> <origin-port>` in a restricted in-cluster inspection Pod with the same `ROUTER_REGISTRY_FILE` as the relay. Supply the approved private origin Service name in `astro-router` and its UDP port from the installation record. This optional check covers v2 slots with an explicit origin. Use `check-route` for offline inventory checks including v1.
 
 Use the projected ServiceAccount token and CA. In `astro-servers`, permit GET of the matching registration, reservations ConfigMap, StatefulSet and game and checker Services. In `astro-router`, permit GET of the approved origin Service and LIST of EndpointSlices. The client filters the list by Service name. No writes, scale permission, credentials for Playit or additional listeners are needed. The default static deployment grants no new permissions.
 
@@ -204,12 +206,12 @@ The [shared preflight fixture](../tests/fixtures/route-preflight.json) models th
 
 | Internal API | Contract |
 | --- | --- |
-| `GET /internal/relay/routes` | The active controller returns a short-lived complete route snapshot with a snapshot ID and each entry's server ID, registry revision, listener port, and approved game Service target. |
+| `GET /internal/relay/routes` | The active controller returns a short-lived complete route snapshot with a snapshot ID. Each entry has `server_id`, `registration_uid`, `route_revision`, `listener_port` and `game_service_port`. Direct routes add `direct_ipv4`. |
 | `POST /internal/relay/routes/{snapshot_id}/ack` | A relay acknowledges a snapshot after installing its routes and binding the required sockets. The controller verifies the relay workload identity and Pod UID and ignores acknowledgements from replaced Pods or stale snapshots. |
 
 Apply complete valid snapshots atomically. Bind the relay's readiness to installation of a current snapshot and stop forwarding a dynamic route when its configuration expires or becomes invalid. Before marking a route installed, check the associated ingress Services' EndpointSlices and accept acknowledgements only from the Pods currently eligible to serve the route. On controller leader change, refresh route validation and relay acknowledgements before reporting installation. On relay restart, obtain and acknowledge the current snapshot before accepting traffic. The relay drops datagrams for an unbound or invalid slot.
 
-### Single-node route delivery ([#7](https://github.com/astroneer-cluster/astro-router/issues/7))
+### Single-node route delivery
 
 Set `ROUTER_DYNAMIC_ROUTES_ENABLED=true` on control and relay only for the isolated profile. The default is off. Use one controller and the relay's `listener` mode. Keep the static registry and all legacy reservations. In control, mount an independently approved `ROUTER_DYNAMIC_ORIGINS_FILE` JSON array. Require unique slot IDs and Service/port pairs. Read the named inventory and the registrations it owns. Deliver only prepared assignments matching the approved profile and preflight checks. Allow at most 128 listeners across static and dynamic routes.
 
@@ -220,7 +222,7 @@ After validating the full inventory, skip slots absent from the current approval
 
 Direct snapshots add `direct_ipv4` to each Direct route. Playit route JSON stays unchanged. Upgrade relays before enabling Direct on control. Older relays reject the new field and cannot acknowledge a Direct snapshot. Require unique public addresses and listeners across Direct and static routes, nonzero backend and listener ports and the existing equal-port rule on Playit. Exercise two distinct public IPv4 addresses on UDP 8777, translated ports, rejected ownership or approval, partial and expired acknowledgements, relay replacement and isolated UDP replies. Keep both profiles on the single-node retained `local-path` / `ReadWriteOnce` scale path. Multiple relay acknowledgements cannot establish previous-writer storage fencing. Replicated-volume startup and multi-node failover remain disabled until independent fencing and recovery are verified.
 
-Expose the two internal relay paths on a separate `ROUTER_RELAY_CONTROL_LISTEN` socket at `0.0.0.0:8445`, using the control server certificate and a dedicated `ROUTER_RELAY_CLIENT_CA_FILE`. The relay calls `https://astro-router-control.astro-router.svc:8445` with `ROUTER_RELAY_SERVER_CA_FILE`, `ROUTER_RELAY_CLIENT_CERT_FILE`, and `ROUTER_RELAY_CLIENT_KEY_FILE`. Use the downward API to populate `ROUTER_POD_NAME` and `ROUTER_POD_UID`. For each request compare the authenticated relay's `X-Astro-Relay-Pod-Name` and `X-Astro-Relay-Pod-Uid` with a live Pod read in `astro-router`, the relay ServiceAccount, label and direct peer IP. Require Pod IP preservation. Keep Kubernetes credentials on control.
+Expose the internal relay paths for routes, acknowledgements and statistics on a separate `ROUTER_RELAY_CONTROL_LISTEN` socket at `0.0.0.0:8445`, using the control server certificate and a dedicated `ROUTER_RELAY_CLIENT_CA_FILE`. The relay calls `https://astro-router-control.astro-router.svc:8445` with `ROUTER_RELAY_SERVER_CA_FILE`, `ROUTER_RELAY_CLIENT_CERT_FILE`, and `ROUTER_RELAY_CLIENT_KEY_FILE`. Use the downward API to populate `ROUTER_POD_NAME` and `ROUTER_POD_UID`. For each request compare the authenticated relay's `X-Astro-Relay-Pod-Name` and `X-Astro-Relay-Pod-Uid` with a live Pod read in `astro-router`, the relay ServiceAccount, label and direct peer IP. Require Pod IP preservation. Keep Kubernetes credentials on control.
 
 The GET response contains `snapshot_id`, a one-use `receipt`, `ttl_ms` (15000) and the complete dynamic `routes` list. Each entry carries `server_id`, `registration_uid`, `route_revision`, `listener_port` and `game_service_port`. Derive the only allowed destination from the server ID. Validate the complete table and bind all new listeners before activation. Send `{"receipt":"<receipt>"}` to the ACK path after application. A successful ACK returns 204. Reject stale, duplicate, expired or foreign receipts. Expire delivery and ACKs using monotonic deadlines, withdraw invalid listeners and their sessions, and gate the relay TCP readiness probe on port 8446 on a current application. Permit authenticated bootstrap before ready endpoints exist.
 
@@ -230,7 +232,7 @@ While a relay Deployment has zero Pods, K3s can publish an IPv4 EndpointSlice wi
 
 Expose `registration_uid` and `route.state` for dynamic `GET /servers/{id}`. Recheck the live preflight and an unexpired ACK for every eligible relay on the same snapshot after the checker probe. Return `installed` with `route.revision`, `route.snapshot_id` and the full acknowledged `route.relay_pod_uids`. No eligible Pod, changed coverage, controller replacement or incomplete acknowledgement yields `pending`. Reject invalid mappings. A new controller starts with empty acknowledgements. The stable route revision is independent of a controller's snapshot IDs.
 
-### Provisioned start ([#8](https://github.com/astroneer-cluster/astro-router/issues/8))
+### Provisioned start
 
 Enable `ROUTER_LIFECYCLE_ENABLED=true` alongside dynamic routes. The installer precreates one `astro-router-slot-state-{slot_id}` ConfigMap per approved slot in `astro-router` with `data["state.json"]` set to the string `{}`. Grant control named get and update. Bind the first versioned write to registration UID, server, revision and provisioning operation. Persist the first router operation across restarts, including after ordinary lifecycle replay expiry. A conflict or ambiguous write requires a fresh read. Never recycle this state automatically.
 
@@ -240,9 +242,16 @@ Verify the registration, installed route, StatefulSet identity, retained `saved`
 
 The API stores the first operation ID in `status.startupOperationId`. Compare the recorded ID to the slot state whenever present. Keep the first operation even after the normal 24-hour expiry. Permit subsequent empty-body start and stop submissions from ordinary delegated actors only after the registration and first start have both succeeded. Continue to use the slot's persisted lifecycle, claim UID, registered workload and the route gate for every subsequent scale-up.
 
+## Open contracts
+
+These points must be settled before the features are built.
+
+- **Local Compose control ([#9](https://github.com/astroneer-cluster/astro-router/issues/9)).** Check whether `checked_at` in the checker's Unix `/status` guarantees when the collection of a sample began. If it does not, the checker has to offer compatible metadata, so that a sample from before a restart is not accepted.
+- **Idle shutdown ([#11](https://github.com/astroneer-cluster/astro-router/issues/11)).** `/players` is a cached array without a time, and `/operations/{id}` shows only operations of the caller. The router needs fresh samples of the current instance and the information whether any operation is queued or running. Keep an idle stop and an explicit stop by an operator apart, and test both.
+
 ## Source boundaries and verification
 
-The planned `domain` handles state transitions and route validation, `application` holds start, stop, and reconciliation use cases, and `adapters` implements Kubernetes and checker clients and UDP forwarding. Verify the readiness check against matching, stale, incomplete, and replaced game instances. Test state transitions, idempotency, StatefulSet permissions, and port preservation on the UDP round trip. For dynamic routes, include concurrent registrations, stale relay acknowledgements, controller leader changes, and launcher UDP probes before checker readiness. Confirm that an invalid reservation or missing backend cannot send a datagram to another world.
+The `domain` handles state transitions, route validation and relay delivery. The `application` holds the start, stop and reconciliation use cases. The `adapters` implement the Kubernetes and checker clients, the control API, Compose and UDP forwarding. Verify the readiness check against matching, stale, incomplete, and replaced game instances. Test state transitions, idempotency, StatefulSet permissions, and port preservation on the UDP round trip. For dynamic routes, include concurrent registrations, stale relay acknowledgements, controller leader changes, and launcher UDP probes before checker readiness. Confirm that an invalid reservation or missing backend cannot send a datagram to another world.
 
 ## Image publication
 

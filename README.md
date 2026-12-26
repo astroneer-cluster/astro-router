@@ -8,7 +8,15 @@
 [![License](https://img.shields.io/github/license/astroneer-cluster/astro-router)](https://github.com/astroneer-cluster/astro-router/blob/main/LICENSE)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/smallmiro)
 
-A Rust service for Astroneer server management in K3s and Kubernetes. The control process reports registered game state over internal HTTPS. The CLI checks one running game against its authenticated checker.
+A Rust service that manages Astroneer servers in K3s and Kubernetes. One binary and one image contain all modes.
+
+| Command | Purpose |
+| --- | --- |
+| `control` | [Reports server state](#read-registered-server-status) over internal HTTPS and [starts and stops](#enable-single-controller-lifecycle) registered StatefulSets |
+| `relay` | [Forwards game UDP](#relay-static-udp-endpoints) to the assigned server |
+| `check-readiness` | [Checks one running game](#check-a-game-instance) against its authenticated checker |
+| `check-route`, `check-route-resources` | [Verify the route of a provisioned server](docs/SPEC.md#dynamically-provisioned-servers) without changing it |
+| `compose-runtime` | [Reads, starts or stops](docs/SPEC.md#local-compose-runtime) one registered local Compose project |
 
 ## Read registered server status
 
@@ -54,7 +62,7 @@ To test [controller failover](docs/SPEC.md#isolated-controller-failover), use tw
 
 ## Relay static UDP endpoints
 
-Run the relay in a separate Pod with the registered servers file and no service account token. Map each public endpoint to its registry listener port. The relay forwards to `{server_id}-game.astro-servers.svc:8777` and replies through the same listener.
+Run the relay in a separate Pod with the registered servers file and no service account token. Map each public endpoint to its registry listener port. The relay forwards to `{server_id}-game.astro-servers.svc` on the registered `game_service_port`, 8777 by default, and replies through the same listener.
 
 ```sh
 export ROUTER_REGISTRY_FILE=/etc/astro-router/servers.json

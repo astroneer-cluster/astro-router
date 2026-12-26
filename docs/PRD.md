@@ -12,6 +12,9 @@ Automate server startup, shutdown, and recovery, and connect game clients to the
 | R-4 | Recover across multiple nodes. | Control leadership changes preserve a single game instance. If the game node fails, restore the same world before resuming connections. |
 | R-5 | Register a route for a server provisioned by `astro-api` and start its game after route installation. | A new registry entry with a matching endpoint reservation becomes routable without a relay restart. Conflicting entries are rejected. Repeated initial start requests share one lifecycle operation, and only a fresh checker result completes startup. |
 
-Start with R-1 and R-2, then verify R-3 with simulated UDP traffic and an actual Steam connection. Enable on-connect startup and idle shutdown once each transition has been verified with the actual game.
+R-1, R-2, R-3 and R-5 are implemented.
 
-R-5 follows route and lifecycle verification and uses the shared [dynamic server provisioning contract](../../astroneeer-cluster/docs/SPEC.md#dynamic-server-provisioning).
+- Steam clients joined through the relay over Playit. Two public IPv4 addresses on `8777/UDP` remain to be verified in [cluster #5](https://github.com/astroneer-cluster/astroneeer-cluster/issues/5).
+- R-4 covers controller handover on one node. Recovery on another node depends on [router #26](https://github.com/astroneer-cluster/astro-router/issues/26).
+- R-5 uses the shared [dynamic server provisioning contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#dynamic-server-provisioning). It is optional and off in the shipped deployments.
+- Starting on connect ([#10](https://github.com/astroneer-cluster/astro-router/issues/10)) and idle shutdown ([#11](https://github.com/astroneer-cluster/astro-router/issues/11)) are not implemented.
