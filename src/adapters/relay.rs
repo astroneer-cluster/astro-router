@@ -2,15 +2,16 @@ use std::{
     collections::HashMap,
     env, io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::Duration,
 };
 
+use socket2::SockRef;
 use tokio::{
     net::{UdpSocket, lookup_host},
-    sync::{Semaphore, mpsc},
-    task::JoinSet,
-    time::{Instant, sleep_until, timeout, timeout_at},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
+    task::{AbortHandle, JoinSet},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
 use super::credential;
@@ -23,7 +24,8 @@ use crate::domain::{
 mod dynamic;
 mod stats;
 const MAX_DATAGRAM: usize = 65_507;
-const QUEUE_SIZE: usize = 4;
+const RETRY_BYTES: usize = 128 * 1024;
+const RETRY_DATAGRAMS: usize = 128;
 
 #[derive(Clone)]
 struct Target {
@@ -120,128 +122,309 @@ pub async fn run() -> Result<(), String> {
     }
 }
 
-struct ClientQueue {
-    sender: mpsc::Sender<Vec<u8>>,
-    packets: Option<Arc<stats::Packets>>,
-}
-
-impl ClientQueue {
-    fn handle_packet(&self, payload: &[u8]) -> bool {
-        let slot = match self.sender.try_reserve() {
-            Ok(slot) => Some(slot),
-            Err(mpsc::error::TrySendError::Full(_)) => None,
-            Err(mpsc::error::TrySendError::Closed(_)) => return false,
-        };
-        if let Some(p) = &self.packets {
-            p.from_client.fetch_add(1, Relaxed);
-            if slot.is_none() {
-                p.queue_full.fetch_add(1, Relaxed);
-            }
-        }
-        if let Some(slot) = slot {
-            slot.send(payload.to_vec());
-        }
-        true
-    }
-}
-
-async fn forward(listener: UdpSocket, target: Target, limits: FlowLimits) -> io::Result<()> {
-    let listener = Arc::new(listener);
-    let mut flows: HashMap<SocketAddr, ClientQueue> = HashMap::new();
-    let mut sessions = JoinSet::new();
-    let mut buffer = vec![0; MAX_DATAGRAM];
-    loop {
-        tokio::select! {
-            result = listener.recv_from(&mut buffer) => {
-                let (len, peer) = result?;
-                if flows.get(&peer).is_some_and(|client| client.handle_packet(&buffer[..len])) {
-                    continue;
-                }
-                flows.retain(|_, client| !client.sender.is_closed());
-                if flows.len() >= limits.per_listener {
-                    if let Some(c) = &target.stats { c.reject(|drops| &mut drops.listener); }
-                    continue;
-                }
-                if flows.keys().filter(|addr| addr.ip() == peer.ip()).count() >= limits.per_source {
-                    if let Some(c) = &target.stats { c.reject(|drops| &mut drops.source); }
-                    continue;
-                }
-                let Ok(permit) = limits.global.clone().try_acquire_owned() else {
-                    if let Some(c) = &target.stats { c.reject(|drops| &mut drops.global); }
-                    continue;
-                };
-                let (sender, input) = mpsc::channel(QUEUE_SIZE);
-                let packets = target.stats.as_ref().map(|c| c.open());
-                flows.insert(peer, ClientQueue { sender, packets: packets.clone() });
-                let listener = listener.clone();
-                let target = target.clone();
-                let first = buffer[..len].to_vec();
-                let idle = limits.idle;
-                sessions.spawn(async move {
-                    let _permit = permit;
-                    let reason = session(listener, peer, &target, input, first, idle, packets.as_deref()).await;
-                    if let (Some(c), Some(p)) = (&target.stats, packets) {
-                        c.close(&p, reason);
-                    }
-                });
-            }
-            Some(_) = sessions.join_next() => {}
-        }
-    }
-}
-
-async fn session(
-    listener: Arc<UdpSocket>,
-    peer: SocketAddr,
-    target: &Target,
-    mut input: mpsc::Receiver<Vec<u8>>,
-    first: Vec<u8>,
-    idle: Duration,
-    packets: Option<&stats::Packets>,
-) -> Closed {
-    let Ok(Ok(mut addresses)) = timeout(
+async fn resolve(target: &Target) -> Option<SocketAddr> {
+    timeout(
         Duration::from_secs(1),
         lookup_host((target.host.as_str(), target.port)),
     )
     .await
-    else {
-        return Closed::Resolve;
-    };
-    let Some(backend) = addresses.find(SocketAddr::is_ipv4) else {
-        return Closed::Resolve;
-    };
-    let Ok(upstream) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await else {
-        return Closed::Connect;
-    };
-    if upstream.connect(backend).await.is_err() {
-        return Closed::Connect;
+    .ok()?
+    .ok()?
+    .find(SocketAddr::is_ipv4)
+}
+
+#[derive(Clone, Copy)]
+struct Backend {
+    address: Option<SocketAddr>,
+    failures: u8,
+}
+
+impl Backend {
+    fn new(address: Option<SocketAddr>) -> Self {
+        Self {
+            address,
+            failures: 0,
+        }
     }
-    let mut buffer = vec![0; MAX_DATAGRAM];
-    let mut deadline = Instant::now() + idle;
-    if !matches!(timeout_at(deadline, upstream.send(&first)).await, Ok(Ok(_))) {
-        return Closed::SendGame;
+
+    fn refresh(&mut self, next: Option<SocketAddr>) {
+        if next.is_some() {
+            *self = Self::new(next);
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            // Give established sessions two quick retries during a DNS outage.
+            if self.failures >= 3 {
+                self.address = None;
+            }
+        }
     }
-    if let Some(p) = packets {
-        p.to_game.fetch_add(1, Relaxed);
+
+    fn verified(&self) -> Option<SocketAddr> {
+        self.address.filter(|_| self.failures == 0)
     }
-    loop {
-        tokio::select! {
-            _ = sleep_until(deadline) => return Closed::Idle,
-            next = input.recv() => {
-                let Some(payload) = next else { return Closed::Disconnected };
-                deadline = Instant::now() + idle;
-                if !matches!(timeout_at(deadline, upstream.send(&payload)).await, Ok(Ok(_))) {
+}
+
+async fn forward(listener: UdpSocket, target: Target, limits: FlowLimits) -> io::Result<()> {
+    // One DNS lookup per listener, regardless of how many clients are joining.
+    let (addresses, backend) = watch::channel(Backend::new(resolve(&target).await));
+    let update_addresses = async {
+        loop {
+            let resolved = addresses.borrow().verified().is_some();
+            sleep(Duration::from_secs(if resolved { 30 } else { 1 })).await;
+            let next = resolve(&target).await;
+            addresses.send_modify(|state| state.refresh(next));
+        }
+    };
+    tokio::select! {
+        result = serve(listener, target.stats.clone(), limits, backend) => result,
+        _ = update_addresses => unreachable!(),
+    }
+}
+
+struct Pending {
+    payload: Box<[u8]>,
+    // Held until send completes, even after the worker has removed it from the channel.
+    _budget: OwnedSemaphorePermit,
+}
+
+struct Flow {
+    upstream: UdpSocket,
+    packets: Option<Arc<stats::Packets>>,
+    last_client: Mutex<Instant>,
+    retry: mpsc::Sender<Pending>,
+    budget: Arc<Semaphore>,
+}
+
+impl Flow {
+    fn connect(
+        backend: SocketAddr,
+        packets: Option<Arc<stats::Packets>>,
+    ) -> io::Result<(Self, mpsc::Receiver<Pending>)> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        socket.set_nonblocking(true)?;
+        socket.connect(backend)?;
+        let (retry, receiver) = mpsc::channel(RETRY_DATAGRAMS);
+        Ok((
+            Self {
+                upstream: UdpSocket::from_std(socket)?,
+                packets,
+                last_client: Mutex::new(Instant::now()),
+                retry,
+                budget: Arc::new(Semaphore::new(RETRY_BYTES)),
+            },
+            receiver,
+        ))
+    }
+
+    fn send(&self, payload: &[u8]) -> io::Result<()> {
+        *self.last_client.lock().unwrap() = Instant::now();
+        // Use the nonblocking socket directly, including before Tokio's first
+        // writable notification. Never overtake a datagram awaiting a retry.
+        if self.budget.available_permits() == RETRY_BYTES {
+            match SockRef::from(&self.upstream).send(payload) {
+                Ok(_) => {
+                    self.sent();
+                    return Ok(());
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.defer(payload)
+    }
+
+    fn defer(&self, payload: &[u8]) -> io::Result<()> {
+        // Charge at least one slot even for a zero-length packet.
+        let cost = payload.len().max(RETRY_BYTES / RETRY_DATAGRAMS);
+        if let Ok(permit) = self.budget.clone().try_acquire_many_owned(cost as u32) {
+            let packet = Pending {
+                payload: payload.into(),
+                _budget: permit,
+            };
+            return self
+                .retry
+                .try_send(packet)
+                .map_err(|_| io::ErrorKind::BrokenPipe.into());
+        }
+        if let Some(p) = &self.packets {
+            p.queue_full.fetch_add(1, Relaxed);
+        }
+        Ok(())
+    }
+
+    fn sent(&self) {
+        if let Some(p) = &self.packets {
+            p.to_game.fetch_add(1, Relaxed);
+        }
+    }
+
+    async fn serve(
+        &self,
+        listener: Arc<UdpSocket>,
+        peer: SocketAddr,
+        mut pending: mpsc::Receiver<Pending>,
+        idle: Duration,
+    ) -> Closed {
+        let retries = async {
+            while let Some(packet) = pending.recv().await {
+                let send = self.upstream.send(&packet.payload);
+                if !matches!(timeout(idle, send).await, Ok(Ok(_))) {
                     return Closed::SendGame;
                 }
-                if let Some(p) = packets { p.to_game.fetch_add(1, Relaxed); }
+                self.sent();
             }
-            result = upstream.recv(&mut buffer) => {
-                let Ok(len) = result else { return Closed::ReceiveGame };
-                if let Some(p) = packets { p.from_game.fetch_add(1, Relaxed); }
-                if !matches!(timeout_at(deadline, listener.send_to(&buffer[..len], peer)).await, Ok(Ok(_))) {
-                    return Closed::SendClient;
+            Closed::Disconnected
+        };
+        self.relay(listener, peer, idle, retries).await
+    }
+
+    async fn relay(
+        &self,
+        listener: Arc<UdpSocket>,
+        peer: SocketAddr,
+        idle: Duration,
+        retries: impl Future<Output = Closed>,
+    ) -> Closed {
+        tokio::select! {
+            reason = retries => reason,
+            reason = self.replies(listener, peer, idle) => reason,
+        }
+    }
+
+    async fn replies(&self, listener: Arc<UdpSocket>, peer: SocketAddr, idle: Duration) -> Closed {
+        let mut buffer = vec![0; MAX_DATAGRAM];
+        let mut deadline = Instant::now() + idle;
+        loop {
+            tokio::select! {
+                _ = sleep_until(deadline) => {
+                    // Client sends bypass this worker. Read their timestamp only
+                    // when the last known deadline is reached.
+                    deadline = *self.last_client.lock().unwrap() + idle;
+                    if deadline <= Instant::now() {
+                        return Closed::Idle;
+                    }
                 }
-                if let Some(p) = packets { p.to_client.fetch_add(1, Relaxed); }
+                result = self.upstream.recv(&mut buffer) => {
+                    let Ok(len) = result else { return Closed::ReceiveGame };
+                    deadline = Instant::now() + idle;
+                    if let Some(p) = &self.packets { p.from_game.fetch_add(1, Relaxed); }
+                    if !matches!(timeout_at(deadline, listener.send_to(&buffer[..len], peer)).await, Ok(Ok(_))) {
+                        return Closed::SendClient;
+                    }
+                    if let Some(p) = &self.packets { p.to_client.fetch_add(1, Relaxed); }
+                }
+            }
+        }
+    }
+}
+
+struct Session {
+    flow: Arc<Flow>,
+    worker: AbortHandle,
+    _permit: OwnedSemaphorePermit,
+}
+
+fn admit(
+    flows: &HashMap<SocketAddr, Session>,
+    limits: &FlowLimits,
+    peer: SocketAddr,
+    stats: Option<&stats::Counters>,
+) -> Option<OwnedSemaphorePermit> {
+    if flows.len() >= limits.per_listener {
+        if let Some(c) = stats {
+            c.reject(|drops| &mut drops.listener);
+        }
+        return None;
+    }
+    if flows.keys().filter(|addr| addr.ip() == peer.ip()).count() >= limits.per_source {
+        if let Some(c) = stats {
+            c.reject(|drops| &mut drops.source);
+        }
+        return None;
+    }
+    let permit = limits.global.clone().try_acquire_owned().ok();
+    if permit.is_none()
+        && let Some(c) = stats
+    {
+        c.reject(|drops| &mut drops.global);
+    }
+    permit
+}
+
+async fn serve(
+    listener: UdpSocket,
+    stats: Option<Arc<stats::Counters>>,
+    limits: FlowLimits,
+    mut backend: watch::Receiver<Backend>,
+) -> io::Result<()> {
+    let listener = Arc::new(listener);
+    let mut flows: HashMap<SocketAddr, Session> = HashMap::new();
+    let mut sessions = JoinSet::new();
+    let mut buffer = vec![0; MAX_DATAGRAM];
+    let mut target = *backend.borrow_and_update();
+    let close = |packets: &Option<Arc<stats::Packets>>, reason| {
+        if let (Some(c), Some(p)) = (&stats, packets) {
+            c.close(p, reason);
+        }
+    };
+    loop {
+        tokio::select! {
+            biased;
+            changed = backend.changed() => {
+                if changed.is_err() { return Ok(()); }
+                let previous = target.address;
+                target = *backend.borrow_and_update();
+                if target.address == previous { continue; }
+                sessions.shutdown().await;
+                for (_, session) in flows.drain() {
+                    close(&session.flow.packets, Closed::Resolve);
+                }
+            }
+            Some(result) = sessions.join_next_with_id() => {
+                match result {
+                    Ok((id, (peer, reason))) => {
+                        if flows.get(&peer).is_some_and(|s| s.worker.id() == id) {
+                            let session = flows.remove(&peer).unwrap();
+                            close(&session.flow.packets, reason);
+                        }
+                    }
+                    Err(error) if error.is_cancelled() => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            result = listener.recv_from(&mut buffer) => {
+                let (len, peer) = result?;
+                if let Some(session) = flows.get(&peer) {
+                    if let Some(p) = &session.flow.packets {
+                        p.from_client.fetch_add(1, Relaxed);
+                    }
+                } else {
+                    let Some(permit) = admit(&flows, &limits, peer, stats.as_deref()) else {
+                        continue;
+                    };
+                    let packets = stats.as_ref().map(|c| c.open());
+                    let Some(backend) = target.verified() else {
+                        close(&packets, Closed::Resolve);
+                        continue;
+                    };
+                    let Ok((flow, retries)) = Flow::connect(backend, packets.clone()) else {
+                        close(&packets, Closed::Connect);
+                        continue;
+                    };
+                    let flow = Arc::new(flow);
+                    let worker = {
+                        let listener = listener.clone();
+                        let flow = flow.clone();
+                        let idle = limits.idle;
+                        sessions.spawn(async move { (peer, flow.serve(listener, peer, retries, idle).await) })
+                    };
+                    flows.insert(peer, Session { flow, worker, _permit: permit });
+                }
+                if flows[&peer].flow.send(&buffer[..len]).is_err() {
+                    let session = flows.remove(&peer).unwrap();
+                    session.worker.abort();
+                    close(&session.flow.packets, Closed::SendGame);
+                }
             }
         }
     }
