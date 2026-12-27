@@ -88,6 +88,9 @@ fn authorize(
     action: Action,
     body: &[u8],
 ) -> Result<(), Error> {
+    if !view.registration["metadata"]["deletionTimestamp"].is_null() {
+        return Err(Error::Missing);
+    }
     let status = &view.registration["status"];
     if actor != PROVISIONER {
         if !body.is_empty() {

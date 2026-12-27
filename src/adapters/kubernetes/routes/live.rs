@@ -1,13 +1,10 @@
 use super::*;
-use crate::{
-    application::Unavailable,
-    domain::{
-        delivery::{Entry, Route, valid_direct_ip},
-        lifecycle::provisioning::Binding,
-        present,
-        registry::{Policy, Server},
-        reservations::Inventory,
-    },
+use crate::domain::{
+    delivery::{Entry, MAX_LISTENERS, Route, valid_direct_ip},
+    lifecycle::provisioning::Binding,
+    present,
+    registry::{Policy, Server},
+    reservations::Inventory,
 };
 use serde::Deserialize;
 use std::net::Ipv4Addr;
@@ -101,35 +98,22 @@ impl Kubernetes {
         id: &str,
         slot: Option<&str>,
     ) -> Result<View, DiscoveryError> {
-        if !valid_server_id(id) || registry.get(id).is_some() {
-            return Err(DiscoveryError::Missing);
-        }
-        let url = format!("{API}/apis/{GROUP}/namespaces/astro-servers/astroneerservers/{id}");
-        let registration = self
-            .get::<Value>(url, &token().await?)
-            .await?
-            .ok_or(DiscoveryError::Missing)?;
-        let uid = registration["metadata"]["uid"]
-            .as_str()
-            .ok_or(Unavailable)?;
-        let status = &registration["status"];
-        if status["resourcesPrepared"] != true || status["state"] == "failed" {
-            return Err(DiscoveryError::Missing);
-        }
-        let reject = || DiscoveryError::Rejected(uid.to_owned());
-        let origin = slot.and_then(|s| approved.0.get(s)).ok_or_else(reject)?;
-        let read = || async {
-            let objects = Objects::read(self, id, &origin.service)
-                .await
-                .map_err(|_| Unavailable)?;
-            let observation = objects
-                .candidate(registry, id, validation::OriginCheck::Approved(origin))
-                .map_err(|_| reject())?;
-            Ok::<_, DiscoveryError>((observation, objects))
-        };
-        let (first, _) = read().await?;
-        let (second, objects) = read().await?;
-        View::from_observations(registration, origin, first, second, objects)
+        let token = token().await?;
+        RouteReader(|url| self.get::<Value>(url, &token))
+            .view(registry, approved, id, slot)
+            .await
+    }
+
+    pub async fn route_entries(
+        &self,
+        registry: &Registry,
+        approved: &Approved,
+    ) -> Result<Vec<Entry>, DiscoveryError> {
+        let inventory = self.inventory(registry).await?;
+        let token = token().await?;
+        RouteReader(|url| self.get::<Value>(url, &token))
+            .entries(registry, approved, &inventory)
+            .await
     }
 
     pub async fn authentic_relay(&self, relay: &Relay) -> Result<bool, Unavailable> {
@@ -141,6 +125,65 @@ impl Kubernetes {
             return Ok(false);
         };
         Ok(is_relay(&pod, relay))
+    }
+}
+
+impl<Get, Response> RouteReader<Get>
+where
+    Get: Fn(String) -> Response,
+    Response: Future<Output = Result<Option<Value>, Unavailable>>,
+{
+    async fn entries(
+        &self,
+        registry: &Registry,
+        approved: &Approved,
+        inventory: &Inventory,
+    ) -> Result<Vec<Entry>, DiscoveryError> {
+        let mut entries = Vec::new();
+        for (id, slot) in approved.assignments(inventory) {
+            match self.view(registry, approved, id, Some(slot)).await {
+                Ok(view) => entries.push(view.entry),
+                Err(DiscoveryError::Missing | DiscoveryError::Rejected(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        if entries.len() + registry.servers().len() > MAX_LISTENERS {
+            return Err(DiscoveryError::Unavailable);
+        }
+        entries.sort_by_key(|entry| entry.route.listener_port);
+        Ok(entries)
+    }
+
+    async fn view(
+        &self,
+        registry: &Registry,
+        approved: &Approved,
+        id: &str,
+        slot: Option<&str>,
+    ) -> Result<View, DiscoveryError> {
+        if !valid_server_id(id) || registry.get(id).is_some() {
+            return Err(DiscoveryError::Missing);
+        }
+        let registration = self.registration(id).await?;
+        let uid = registration["metadata"]["uid"]
+            .as_str()
+            .ok_or(Unavailable)?;
+        let status = &registration["status"];
+        if status["resourcesPrepared"] != true || status["state"] == "failed" {
+            return Err(DiscoveryError::Missing);
+        }
+        let reject = || DiscoveryError::Rejected(uid.to_owned());
+        let origin = slot.and_then(|s| approved.0.get(s)).ok_or_else(reject)?;
+        let read = || async {
+            let objects = self.read(id, &origin.service, &registration).await?;
+            let observation = objects
+                .candidate(registry, id, validation::OriginCheck::Approved(origin))
+                .map_err(|_| reject())?;
+            Ok::<_, DiscoveryError>((observation, objects))
+        };
+        let (first, _) = read().await?;
+        let (second, objects) = read().await?;
+        View::from_observations(registration, origin, first, second, objects)
     }
 }
 
@@ -227,6 +270,7 @@ fn is_relay(pod: &Value, relay: &Relay) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::{cell::Cell, future::ready};
 
     const ID: &str = "contract-test";
     const REVISION: &str =
@@ -261,6 +305,160 @@ mod tests {
             service: "slot-03-relay".into(),
             port: 8777,
             direct_ipv4: Some([192, 0, 2, 3].into()),
+        }
+    }
+
+    fn resource(objects: &Objects, url: &str) -> Value {
+        if url.ends_with("/configmaps/astro-route-reservations") {
+            objects.inventory.clone()
+        } else if url == set_url(ID) {
+            objects.workload.clone()
+        } else if url.ends_with("/services/contract-test-game") {
+            objects.game.clone()
+        } else if url.ends_with("/services/contract-test-checker") {
+            objects.checker.clone()
+        } else if url.ends_with("/services/slot-03-relay") {
+            objects.origin.clone()
+        } else if url.contains("/endpointslices?") {
+            objects.slices.clone()
+        } else {
+            panic!("unexpected read: {url}")
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_withdraws_terminating_registration_without_reading_removed_resources() {
+        use crate::domain::delivery::Delivery;
+        use std::time::Instant;
+
+        let registry =
+            Registry::parse(include_str!("../../../../tests/fixtures/registry.json")).unwrap();
+        let mut objects = direct_fixture();
+        let mut pool: Value = serde_json::from_str(
+            objects.inventory["data"]["reservations.json"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        pool["slots"][3]["owner"] =
+            json!({"kind":"registration","serverId":"retained","uid":"other-uid"});
+        objects.inventory["data"]["reservations.json"] = json!(pool.to_string());
+        objects.registration["metadata"]["deletionTimestamp"] = Value::Null;
+        let inventory = Inventory::parse(pool.to_string().as_bytes(), &registry).unwrap();
+        let approved = Approved::parse(
+            br#"[
+            {"slot_id":"slot-03","service":"slot-03-relay","port":8777,"direct_ipv4":"192.0.2.3"},
+            {"slot_id":"slot-04","service":"slot-04-relay","port":8777,"direct_ipv4":"192.0.2.4"}
+        ]"#,
+        )
+        .unwrap();
+        assert_eq!(approved.assignments(&inventory).count(), 2);
+        let mut retired = objects.registration.clone();
+        retired["metadata"]["name"] = json!("retained");
+        retired["metadata"]["uid"] = json!("other-uid");
+        retired["metadata"]["deletionTimestamp"] = json!("2026-12-27T12:00:00Z");
+        let reader = RouteReader(|url: String| {
+            let resource = if url.ends_with("/astroneerservers/retained") {
+                retired.clone()
+            } else if url.ends_with("/astroneerservers/contract-test") {
+                objects.registration.clone()
+            } else {
+                assert!(
+                    !url.contains("retained") && !url.contains("slot-04"),
+                    "{url}"
+                );
+                resource(&objects, &url)
+            };
+            ready(Ok(Some(resource)))
+        });
+        let entries = reader
+            .entries(&registry, &approved, &inventory)
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        let healthy = entries[0].clone();
+        assert_eq!(healthy.route.server_id, ID);
+        let mut old = healthy.clone();
+        old.route.server_id = "retained".into();
+        old.route.registration_uid = "other-uid".into();
+        old.route.listener_port = 18780;
+        old.route.direct_ipv4 = Some([192, 0, 2, 4].into());
+        let mut delivery = Delivery::default();
+        let now = Instant::now();
+        for relay in &healthy.targets {
+            let snapshot = delivery.issue(vec![healthy.clone(), old.clone()], relay, now);
+            assert!(delivery.ack(relay, &snapshot.snapshot_id, &snapshot.receipt, now));
+        }
+        assert!(delivery.installed(&old, now));
+        for relay in &healthy.targets {
+            let snapshot = delivery.issue(entries.clone(), relay, now);
+            assert_eq!(snapshot.routes, std::slice::from_ref(&healthy.route));
+            assert!(delivery.ack(relay, &snapshot.snapshot_id, &snapshot.receipt, now));
+        }
+        assert!(!delivery.installed(&old, now));
+        assert!(delivery.installed(&healthy, now));
+    }
+
+    #[tokio::test]
+    async fn write_recheck_requires_the_same_live_registration() {
+        let expected = direct_fixture().registration;
+        let check = async |current: Option<Value>| {
+            RouteReader(|_| ready(Ok(current.clone())))
+                .confirm(ID, &expected)
+                .await
+        };
+        assert!(check(Some(expected.clone())).await.is_ok());
+        assert!(matches!(check(None).await, Err(DiscoveryError::Missing)));
+        let mut deleting = expected.clone();
+        deleting["metadata"]["deletionTimestamp"] = json!("2026-12-27T12:00:00Z");
+        assert!(matches!(
+            check(Some(deleting)).await,
+            Err(DiscoveryError::Missing)
+        ));
+        for field in ["uid", "resourceVersion"] {
+            let mut changed = expected.clone();
+            changed["metadata"][field] = json!("changed");
+            assert!(matches!(
+                check(Some(changed)).await,
+                Err(DiscoveryError::Unavailable)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn terminating_registration_wins_over_missing_workload_during_either_read() {
+        let registry =
+            Registry::parse(include_str!("../../../../tests/fixtures/registry.json")).unwrap();
+        let approved = Approved(BTreeMap::from([("slot-03".into(), direct())]));
+        let objects = direct_fixture();
+        for (deleting_on, missing_on) in [(1, 0), (2, 0), (2, 1), (3, 0), (3, 2), (0, 1), (0, 2)] {
+            let registrations = Cell::new(0);
+            let workloads = Cell::new(0);
+            let reader = RouteReader(|url: String| {
+                if url.ends_with("/astroneerservers/contract-test") {
+                    registrations.set(registrations.get() + 1);
+                    let mut registration = objects.registration.clone();
+                    if registrations.get() == deleting_on {
+                        registration["metadata"]["deletionTimestamp"] =
+                            json!("2026-12-27T12:00:00Z");
+                    }
+                    return ready(Ok(Some(registration)));
+                }
+                if url == set_url(ID) {
+                    workloads.set(workloads.get() + 1);
+                    if workloads.get() == missing_on {
+                        return ready(Ok(None));
+                    }
+                }
+                ready(Ok(Some(resource(&objects, &url))))
+            });
+            let view = reader.view(&registry, &approved, ID, Some("slot-03")).await;
+            if deleting_on == 0 {
+                assert!(matches!(view, Err(DiscoveryError::Unavailable)));
+            } else {
+                assert!(matches!(view, Err(DiscoveryError::Missing)));
+                assert_eq!(workloads.get(), deleting_on - 1);
+            }
         }
     }
 

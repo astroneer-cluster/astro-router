@@ -12,6 +12,7 @@ A Rust service that manages Astroneer servers in K3s and Kubernetes. One binary 
 
 | Command | Purpose |
 | --- | --- |
+| `capabilities` | Lists supported operator features, one per line, without cluster access. See [retiring registrations](docs/SPEC.md#retiring-registrations). |
 | `control` | [Reports server state](#read-registered-server-status) over internal HTTPS and [starts and stops](#enable-single-controller-lifecycle) registered StatefulSets |
 | `relay` | [Forwards game UDP](#relay-static-udp-endpoints) to the assigned server |
 | `check-readiness` | [Checks one running game](#check-a-game-instance) against its authenticated checker |

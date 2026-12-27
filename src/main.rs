@@ -9,6 +9,7 @@ use application::Health;
 use domain::GameInstance;
 
 const USAGE: &str = "Usage: astro-router [--help]
+       astro-router capabilities
        astro-router control
        astro-router relay
        astro-router check-route <server-id> <registration-uid> <route-revision>
@@ -22,6 +23,10 @@ async fn main() -> ExitCode {
     match args.as_slice() {
         [] => help(),
         [flag] if flag == "--help" => help(),
+        [command] if command == "capabilities" => {
+            println!("skip-terminating-registrations/v1");
+            ExitCode::SUCCESS
+        }
         [command] if command == "control" => match adapters::control::run().await {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => config_error(&error),

@@ -7,6 +7,18 @@ const V1: &str = "sha256:4f869d4f472e11047c633097472045c06dc51379a006ed8e6d6c83a
 const V2: &str = "sha256:58996174fa49988129b2eea84abb7183d2a5d6d31a5da8612d04ed2473145c8a";
 
 #[test]
+fn capabilities_reports_terminating_registration_support_without_cluster_access() {
+    let output = Command::new(env!("CARGO_BIN_EXE_astro-router"))
+        .env_clear()
+        .arg("capabilities")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"skip-terminating-registrations/v1\n");
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
 fn resource_check_rejects_untrusted_paths_and_invalid_ports_before_cluster_access() {
     for (id, origin, port) in [
         ("../other", "pilot-relay", "35769"),

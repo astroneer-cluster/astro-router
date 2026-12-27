@@ -51,6 +51,22 @@ fn fixture() -> (View, String) {
 }
 
 #[test]
+fn terminating_registration_cannot_authorize_a_stale_start() {
+    let (mut view, key) = fixture();
+    view.registration["metadata"]["deletionTimestamp"] = json!("2026-12-27T12:00:00Z");
+    let body = json!({"route_revision":view.binding.route_revision}).to_string();
+    assert_eq!(
+        authorize(&view, PROVISIONER, &key, Action::Start, body.as_bytes()),
+        Err(Error::Missing)
+    );
+    view.registration["status"]["state"] = json!("succeeded");
+    assert_eq!(
+        authorize(&view, "operator", "request", Action::Start, b""),
+        Err(Error::Missing)
+    );
+}
+
+#[test]
 fn require_matching_revision_role_operation_key_and_stage() {
     let (mut view, key) = fixture();
     let good = json!({"route_revision":view.binding.route_revision}).to_string();
