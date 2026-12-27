@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     adapters::kubernetes::routes::{Approved, DiscoveryError, View},
-    domain::delivery::{Delivery, Entry, MAX_LISTENERS, Relay},
+    domain::delivery::{Delivery, Entry, Relay},
 };
 use axum::body::{Body, to_bytes};
 use serde::Deserialize;
@@ -152,7 +152,8 @@ impl Dynamic {
             // Serialize refreshes, so a slow older read cannot replace a newer table.
             let _guard = self.refresh.lock().await;
             let entries = self
-                .entries()
+                .kube
+                .route_entries(&self.registry, &self.approved)
                 .await
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             let snapshot = self
@@ -185,27 +186,6 @@ impl Dynamic {
             return Err(StatusCode::CONFLICT);
         }
         Ok(StatusCode::NO_CONTENT.into_response())
-    }
-
-    async fn entries(&self) -> Result<Vec<Entry>, DiscoveryError> {
-        let inventory = self.kube.inventory(&self.registry).await?;
-        let mut entries = Vec::new();
-        for (id, slot) in self.approved.assignments(&inventory) {
-            match self
-                .kube
-                .route_view(&self.registry, &self.approved, id, Some(slot))
-                .await
-            {
-                Ok(view) => entries.push(view.entry),
-                Err(DiscoveryError::Missing | DiscoveryError::Rejected(_)) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        if entries.len() + self.registry.servers().len() > MAX_LISTENERS {
-            return Err(DiscoveryError::Unavailable);
-        }
-        entries.sort_by_key(|entry| entry.route.listener_port);
-        Ok(entries)
     }
 
     async fn inspect(&self, id: &str) -> Result<View, DiscoveryError> {

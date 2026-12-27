@@ -128,8 +128,7 @@ impl Kubernetes {
         cm["data"]["state.json"] =
             Value::String(serde_json::to_string(state).map_err(|_| Unavailable)?);
         let token = token().await?;
-        self.authorize_mutation(&view.server.server_id, &token, Some(&view.workload))
-            .await?;
+        self.authorize_slot(view, &token).await?;
         self.put(slot_url(&view.slot), &cm, &token).await
     }
 
@@ -164,8 +163,7 @@ impl Kubernetes {
         let id = &view.server.server_id;
         if let Some(body) = scale_body(id, &view.workload, action)? {
             let token = token().await?;
-            self.authorize_mutation(id, &token, Some(&view.workload))
-                .await?;
+            self.authorize_slot(view, &token).await?;
             self.put(format!("{}/scale", set_url(id)), &body, &token)
                 .await?;
         }

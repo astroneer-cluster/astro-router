@@ -208,6 +208,10 @@ Use the projected ServiceAccount token and CA. In `astro-servers`, permit GET of
 
 The [shared preflight fixture](../tests/fixtures/route-preflight.json) models the seven Kubernetes responses. It includes one game UDP port and only the two checker TCP ports, avoiding ambiguous named target resolution. The observation is for diagnostics. It grants no authorization to start a server or install a route. Full template admission, authenticated per-Pod snapshot acknowledgements, PVC ownership and external verification remain separate gates.
 
+### Retiring registrations
+
+An operator may retain a terminating registration and its occupied reservation after removing the workload. A registration with a deletion timestamp is absent from route discovery. Do not load its removed workload or Services, install a route or start it. Reject it again during validation if deletion began during a read. Keep healthy sibling routes available. Missing resources for an active registration remain an error. The read-only `astro-router capabilities` command reports `skip-terminating-registrations/v1` on its own line. Verify the behavior with a terminating registration beside an active one and with missing resources for an active registration.
+
 ### Relay route delivery
 
 | Internal API | Contract |
