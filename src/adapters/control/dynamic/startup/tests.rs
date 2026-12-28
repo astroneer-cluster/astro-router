@@ -41,6 +41,8 @@ fn fixture() -> (View, String) {
             endpoint: "192.0.2.3:35769".parse().unwrap(),
             listener_port: 35769,
             game_service_port: 35769,
+            ip_acl_path: None,
+            ip_acl_binding_id: None,
         },
         slot: data["slotId"].as_str().unwrap().into(),
         binding,

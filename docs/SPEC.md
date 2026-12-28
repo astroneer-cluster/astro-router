@@ -173,6 +173,8 @@ Keep static Service identities stable while forwarding. When changing a static r
 
 #### Static bindings
 
+The control implementation accepts the [annotated registry](../tests/fixtures/static-acl-registry.json) and [initial factory state](../tests/fixtures/static-acl.json). The relay refuses to start with this profile until enforcement support is installed. Keep the feature off until both binaries support it.
+
 Keep existing unannotated registries open by default. Set `ROUTER_STATIC_IP_ACL_ENABLED=true` on both control and relay for a managed installation. Use one controller and one `Recreate` relay in listener mode on the designated node. Keep dynamic delivery and leader election disabled. With the flag, require an explicit `ip_acl_path` on every static server. Reject annotated registries with the flag off.
 
 | Path | Meaning |

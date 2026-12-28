@@ -117,14 +117,21 @@ impl Kubernetes {
     }
 
     pub async fn authentic_relay(&self, relay: &Relay) -> Result<bool, Unavailable> {
+        Ok(self.relay_pod(relay).await?.is_some())
+    }
+
+    pub(in crate::adapters::kubernetes) async fn relay_pod(
+        &self,
+        relay: &Relay,
+    ) -> Result<Option<Value>, Unavailable> {
         if !valid_origin_name(&relay.name) || relay.uid.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         let url = format!("{API}/api/v1/namespaces/astro-router/pods/{}", relay.name);
-        let Some(pod) = self.get::<Value>(url, &token().await?).await? else {
-            return Ok(false);
-        };
-        Ok(is_relay(&pod, relay))
+        Ok(self
+            .get::<Value>(url, &token().await?)
+            .await?
+            .filter(|pod| is_relay(pod, relay)))
     }
 }
 
@@ -249,6 +256,8 @@ impl View {
                 endpoint: second.endpoint,
                 listener_port: second.listener_port,
                 game_service_port: second.game_service_port,
+                ip_acl_path: None,
+                ip_acl_binding_id: None,
             },
         })
     }

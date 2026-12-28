@@ -1,6 +1,7 @@
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Deserializer};
 
+pub mod acl;
 pub mod delivery;
 pub mod election;
 pub mod lifecycle;
@@ -9,6 +10,10 @@ pub mod reservations;
 pub mod traffic;
 
 const MAX_SAMPLE_AGE_MS: u64 = 30_000;
+
+pub(crate) fn valid_key(key: &str) -> bool {
+    (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
+}
 
 // Optional fields may be omitted, but a present field must never be null.
 pub(crate) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(

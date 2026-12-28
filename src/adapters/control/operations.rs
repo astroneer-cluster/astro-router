@@ -103,9 +103,7 @@ impl<W: Platform, C: Health> Control<W, C> {
             return Err(StatusCode::BAD_REQUEST);
         }
         let key = single(headers, "idempotency-key")
-            .filter(|key| {
-                (1..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_graphic())
-            })
+            .filter(|key| crate::domain::valid_key(key))
             .ok_or(StatusCode::BAD_REQUEST)?;
         let Some((server, worker)) = registered else {
             return Ok(self

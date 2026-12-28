@@ -29,6 +29,7 @@ pub(super) struct RelayApi {
     kube: Kubernetes,
     dynamic: Option<Arc<Dynamic>>,
     reports: Option<super::SharedReports>,
+    policies: Option<super::acl::Policies>,
     address: SocketAddr,
     tls: TlsAcceptor,
 }
@@ -58,6 +59,7 @@ impl RelayApi {
         kube: Kubernetes,
         dynamic: Option<Arc<Dynamic>>,
         reports: Option<super::SharedReports>,
+        policies: Option<super::acl::Policies>,
     ) -> Result<Self, String> {
         let address = env::var("ROUTER_RELAY_CONTROL_LISTEN")
             .map_err(|_| "missing ROUTER_RELAY_CONTROL_LISTEN")?
@@ -72,6 +74,7 @@ impl RelayApi {
             kube,
             dynamic,
             reports,
+            policies,
             address,
             tls,
         })
@@ -112,6 +115,13 @@ impl RelayApi {
                 .into(),
             ip: *peer.ip(),
         };
+        if request.uri().query().is_some() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if super::acl::is_delivery(request.uri().path()) {
+            let app = self.policies.as_deref().ok_or(StatusCode::NOT_FOUND)?;
+            return super::acl::delivery(app, request, relay).await;
+        }
         if !self
             .kube
             .authentic_relay(&relay)
@@ -119,9 +129,6 @@ impl RelayApi {
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         {
             return Err(StatusCode::FORBIDDEN);
-        }
-        if request.uri().query().is_some() {
-            return Err(StatusCode::BAD_REQUEST);
         }
         if request.uri().path() == "/internal/relay/stats" {
             let reports = self.reports.as_ref().ok_or(StatusCode::NOT_FOUND)?;

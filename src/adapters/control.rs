@@ -28,6 +28,7 @@ use crate::{
     domain::traffic::Reports,
 };
 
+mod acl;
 mod dynamic;
 mod operations;
 use dynamic::{Dynamic, RelayApi};
@@ -74,6 +75,17 @@ pub async fn run() -> Result<(), String> {
         &credential("ROUTER_CONTROL_CLIENT_CA_FILE")?,
     )?;
     let lifecycle = enabled("ROUTER_LIFECYCLE_ENABLED")?;
+    let acl_enabled = enabled("ROUTER_STATIC_IP_ACL_ENABLED")?;
+    registry.check_acl(acl_enabled)?;
+    if acl_enabled
+        && (enabled("ROUTER_DYNAMIC_ROUTES_ENABLED")?
+            || enabled("ROUTER_LEADER_ELECTION")?
+            || registry.servers().len() > crate::domain::delivery::MAX_LISTENERS)
+    {
+        return Err(
+            "static IP ACL requires a single controller and at most 128 static listeners".into(),
+        );
+    }
     let checker = CheckerClient::from_env()?;
     let mut kube = Kubernetes::in_cluster()?;
     let leadership = if enabled("ROUTER_LEADER_ELECTION")? {
@@ -97,12 +109,33 @@ pub async fn run() -> Result<(), String> {
         .transpose()?
         .map(Arc::new);
     let reports = enabled("ROUTER_RELAY_STATS_ENABLED")?.then(SharedReports::default);
-    let relay_api = (dynamic.is_some() || reports.is_some())
-        .then(|| RelayApi::load(kube.clone(), dynamic.clone(), reports.clone()))
+    let policies = if acl_enabled {
+        let node = env::var("ROUTER_SINGLE_NODE_HOSTNAME")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or("ROUTER_SINGLE_NODE_HOSTNAME is required for static IP ACL")?;
+        Some(Arc::new(crate::application::acl::Control::new(
+            kube.clone(),
+            registry.clone(),
+            node,
+        )))
+    } else {
+        None
+    };
+    let relay_api = (dynamic.is_some() || reports.is_some() || policies.is_some())
+        .then(|| {
+            RelayApi::load(
+                kube.clone(),
+                dynamic.clone(),
+                reports.clone(),
+                policies.clone(),
+            )
+        })
         .transpose()?;
     let mut control = Control::new(registry, kube, checker, lifecycle);
     control.dynamic = dynamic;
     control.reports = reports;
+    control.policies = policies;
     let listener = TcpListener::bind(address)
         .await
         .map_err(|e| format!("cannot bind control listener ({e})"))?;
@@ -164,6 +197,7 @@ struct Control<W, C> {
     lifecycle_enabled: bool,
     dynamic: Option<Arc<Dynamic>>,
     reports: Option<SharedReports>,
+    policies: Option<acl::Policies>,
 }
 
 impl<W: Platform, C: Health> Control<W, C> {
@@ -182,10 +216,14 @@ impl<W: Platform, C: Health> Control<W, C> {
             lifecycle_enabled: enabled,
             dynamic: None,
             reports: None,
+            policies: None,
         }
     }
 
     async fn handle(&self, req: Request<axum::body::Body>) -> Response {
+        if acl::matches(req.uri().path()) {
+            return acl::manage(self.policies.as_deref(), &self.registry, req).await;
+        }
         let relay_read = self.reports.is_some()
             && req.uri().path().starts_with("/servers/")
             && req.uri().path().ends_with("/relay");

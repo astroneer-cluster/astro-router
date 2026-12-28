@@ -1,3 +1,4 @@
+pub mod acl;
 pub mod lifecycle;
 
 use crate::domain::{
