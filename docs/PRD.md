@@ -2,7 +2,9 @@
 
 ## Goal
 
-Automate server startup, shutdown, and recovery, and connect game clients to the UDP endpoint for the intended world. Track the desired and actual states separately so a server stopped by an operator stays stopped.
+Handle explicit start and stop requests, recover servers according to their configured policy, and route game clients to the intended world. Track the desired and actual states separately so a server stopped by an operator stays stopped.
+
+Starting a server when a client connects and shutting it down when no players are online are both out of scope.
 
 | ID | Requirement | Acceptance criteria |
 | --- | --- | --- |
@@ -17,4 +19,3 @@ R-1, R-2, R-3 and R-5 are implemented.
 - Steam clients joined through the relay over Playit. Two public IPv4 addresses on `8777/UDP` remain to be verified in [cluster #5](https://github.com/astroneer-cluster/astroneeer-cluster/issues/5).
 - R-4 covers controller handover on one node. Recovery on another node depends on [router #26](https://github.com/astroneer-cluster/astro-router/issues/26).
 - R-5 uses the shared [dynamic server provisioning contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#dynamic-server-provisioning). It is optional and off in the shipped deployments.
-- Starting on connect ([#10](https://github.com/astroneer-cluster/astro-router/issues/10)) and idle shutdown ([#11](https://github.com/astroneer-cluster/astro-router/issues/11)) are not implemented.
