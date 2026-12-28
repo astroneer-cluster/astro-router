@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 
 use super::valid_server_id;
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AclPath {
+    Managed,
+    Legacy,
+    Upstream,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Policy {
@@ -23,6 +31,10 @@ pub struct Server {
     pub(crate) listener_port: u16,
     #[serde(default = "default_game_service_port")]
     pub(crate) game_service_port: u16,
+    #[serde(default, deserialize_with = "super::present")]
+    pub(crate) ip_acl_path: Option<AclPath>,
+    #[serde(default, deserialize_with = "super::present")]
+    pub(crate) ip_acl_binding_id: Option<String>,
 }
 
 fn default_game_service_port() -> u16 {
@@ -44,7 +56,22 @@ impl Registry {
         let mut servers = HashMap::new();
         let mut endpoints = HashSet::new();
         let mut listeners = HashSet::new();
+        let mut bindings = HashSet::new();
+        let annotated = config
+            .servers
+            .iter()
+            .any(|server| server.ip_acl_path.is_some());
         for server in config.servers {
+            if server.ip_acl_path.is_some() != annotated
+                || (server.ip_acl_path == Some(AclPath::Managed))
+                    != server.ip_acl_binding_id.is_some()
+                || server
+                    .ip_acl_binding_id
+                    .as_ref()
+                    .is_some_and(|id| !super::acl::valid_uuid(id) || !bindings.insert(id.clone()))
+            {
+                return Err("invalid static ACL binding");
+            }
             if !valid_server_id(&server.server_id) {
                 return Err("invalid registered server ID");
             }
@@ -75,12 +102,50 @@ impl Registry {
     pub fn servers(&self) -> impl ExactSizeIterator<Item = &Server> {
         self.0.values()
     }
+
+    pub fn check_acl(&self, enabled: bool) -> Result<(), &'static str> {
+        if self.servers().any(|s| s.ip_acl_path.is_some()) != enabled {
+            return Err("registry must match ROUTER_STATIC_IP_ACL_ENABLED");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn acl_bindings_must_be_explicit_unique_and_managed() {
+        let raw = include_str!("../../tests/fixtures/static-acl-registry.json");
+        assert!(Registry::parse(raw).is_ok());
+        let mut config: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let mut bad = config.clone();
+        bad["servers"][1]["ip_acl_binding_id"] = config["servers"][0]["ip_acl_binding_id"].clone();
+        assert!(Registry::parse(&bad.to_string()).is_err());
+        for invalid in [
+            json!(null),
+            json!(""),
+            json!("foo"),
+            json!("CAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"),
+        ] {
+            bad["servers"][1]["ip_acl_binding_id"] = invalid;
+            assert!(Registry::parse(&bad.to_string()).is_err());
+        }
+        config["servers"][1]["ip_acl_path"] = json!("upstream");
+        assert!(Registry::parse(&config.to_string()).is_err());
+        config["servers"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("ip_acl_binding_id");
+        assert!(Registry::parse(&config.to_string()).is_ok());
+        config["servers"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("ip_acl_path");
+        assert!(Registry::parse(&config.to_string()).is_err());
+    }
 
     #[test]
     fn only_accepts_explicit_nonzero_integer_game_service_ports() {

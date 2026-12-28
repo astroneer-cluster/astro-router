@@ -6,6 +6,41 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use reqwest::{Certificate, Client, Identity};
 
 #[tokio::test]
+async fn acl_delegation_is_checked_even_for_legacy_listeners_with_lifecycle_disabled() {
+    use axum::body::{Body, to_bytes};
+    let app = Control::new(
+        Registry::parse(include_str!("../../../tests/fixtures/registry.json")).unwrap(),
+        TestCluster::default(),
+        TestCluster::default(),
+        false,
+    );
+    let request = |target: &str, grant: &str| {
+        Request::builder()
+            .uri("/servers/factory/ip-acl")
+            .header("x-astro-actor", "operator")
+            .header("x-astro-permission", grant)
+            .header("x-astro-server-id", target)
+            .body(Body::empty())
+            .unwrap()
+    };
+    for req in [request("factory", "view"), request("second", "operate")] {
+        let denied = app.handle(req).await;
+        assert_eq!(denied.status(), 403);
+        assert_eq!(denied.headers()["cache-control"], "no-store");
+    }
+    let response = app.handle(request("factory", "operate")).await;
+    assert_eq!(response.status(), 200);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"server_id":"factory","binding_id":null,
+        "listener_port":18777,"mode":null,"entries":[],"desired_revision":null,
+        "applied_revision":null,"status":"unsupported"})
+    );
+}
+
+#[tokio::test]
 async fn relay_read_requires_delegation_and_fresh_evidence_for_one_server() {
     use crate::domain::{delivery::Relay, traffic::Listener};
     use axum::body::{Body, to_bytes};

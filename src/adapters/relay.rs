@@ -73,6 +73,11 @@ pub async fn run() -> Result<(), String> {
     let registry =
         Registry::parse(std::str::from_utf8(&bytes).map_err(|_| "invalid registry encoding")?)?;
     let count = registry.servers().len();
+    let acl = super::control::enabled("ROUTER_STATIC_IP_ACL_ENABLED")?;
+    registry.check_acl(acl)?;
+    if acl {
+        return Err("static IP ACL requires a relay with enforcement support".into());
+    }
     let dynamic = super::control::enabled("ROUTER_DYNAMIC_ROUTES_ENABLED")?;
     if dynamic && bind_endpoint {
         return Err("dynamic relay requires listener mode".into());

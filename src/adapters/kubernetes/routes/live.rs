@@ -256,6 +256,8 @@ impl View {
                 endpoint: second.endpoint,
                 listener_port: second.listener_port,
                 game_service_port: second.game_service_port,
+                ip_acl_path: None,
+                ip_acl_binding_id: None,
             },
         })
     }
