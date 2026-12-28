@@ -25,6 +25,7 @@ async fn main() -> ExitCode {
         [flag] if flag == "--help" => help(),
         [command] if command == "capabilities" => {
             println!("skip-terminating-registrations/v1");
+            println!("static-ip-acl/v1");
             ExitCode::SUCCESS
         }
         [command] if command == "control" => match adapters::control::run().await {

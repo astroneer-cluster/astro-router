@@ -173,7 +173,7 @@ Keep static Service identities stable while forwarding. When changing a static r
 
 #### Static bindings
 
-The control implementation accepts the [annotated registry](../tests/fixtures/static-acl-registry.json) and [initial factory state](../tests/fixtures/static-acl.json). The relay refuses to start with this profile until enforcement support is installed. Keep the feature off until both binaries support it.
+The control implementation accepts the [annotated registry](../tests/fixtures/static-acl-registry.json) and [initial factory state](../tests/fixtures/static-acl.json). Before enabling managed listeners, verify both binaries report `static-ip-acl/v1` on its own line in `astro-router capabilities`.
 
 Keep existing unannotated registries open by default. Set `ROUTER_STATIC_IP_ACL_ENABLED=true` on both control and relay for a managed installation. Use one controller and one `Recreate` relay in listener mode on the designated node. Keep dynamic delivery and leader election disabled. With the flag, require an explicit `ip_acl_path` on every static server. Reject annotated registries with the flag off.
 
@@ -247,6 +247,8 @@ Reuse the private relay mTLS identity, headers and trust roots on 8445 described
 Check the observed IPv4 source immediately after each receive and before flow lookup, allocation or forwarding. Open mode admits all sources on the assigned route. Allowlist mode requires at least one unexpired match. An empty list denies all. For managed paths reject traffic in both directions on cold start, missing or invalid policy, binding mismatch or lease expiry, including while waiting for control recovery.
 
 Recheck queued sends and replies. On revocation, expiry or withdrawal, discard affected packets, stop the corresponding workers and release permits before acknowledging application. Keep other worlds and still-authorized flows active. Preserve flow caps, ordering and startup traffic for admitted clients. Expose aggregate admitted, denied and expiry counters and applied revision without source addresses or payloads.
+
+Refresh every two seconds on the dedicated 8445 connection. Limit a full response to 8 MiB to accommodate 128 policies with 256 entries each. A transport outage can retain an existing lease only to its original deadline. Withdraw untrusted snapshots and refuse their acknowledgements. Never restore a lower revision or different content under the same revision. Keep host clocks synchronized for UTC expiry. Guard local expiry against a backward wall-clock step during process lifetime. Report bounded cumulative counts and the currently leased revision per managed server in relay logs every ten seconds.
 
 Test two independent worlds, concurrent edits, stale requests and receipts, ambiguous writes and retries after restart, changed Pod and container identities, entry and lease deadlines, unavailable state, reassigned listeners, CIDR boundaries and overlapping entries. Require zero denied backend datagrams and zero post-revocation replies, including queued work. Verify admitted traffic on the other world during failures. Record isolated UDP, actual K3s, source preservation and Steam verification separately in [orchestrator #38](https://github.com/astroneer-cluster/orchestrator/issues/38).
 

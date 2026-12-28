@@ -1,6 +1,31 @@
 use super::*;
 
 #[tokio::test]
+async fn managed_cold_start_drops_before_allocation() {
+    let listener = bind(Ipv4Addr::LOCALHOST, 0).await;
+    let destination = listener.local_addr().unwrap();
+    let backend = bind(Ipv4Addr::LOCALHOST, 0).await;
+    let client = bind(Ipv4Addr::LOCALHOST, 0).await;
+    let limits = FlowLimits::default();
+    let permits = limits.global.clone();
+    let (_sender, controller) = acl::channel("factory");
+    let relay = tokio::spawn(forward_controlled(
+        listener,
+        target(&backend),
+        limits,
+        Some(controller),
+    ));
+    client.send_to(b"cold", destination).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), backend.recv(&mut [0; 32]))
+            .await
+            .is_err()
+    );
+    assert_eq!(permits.available_permits(), MAX_FLOWS);
+    relay.abort();
+}
+
+#[tokio::test]
 async fn bursts_reach_the_game_and_client_in_order_on_new_and_established_flows() {
     let listener = bind(Ipv4Addr::LOCALHOST, 0).await;
     let address = listener.local_addr().unwrap();
@@ -182,7 +207,13 @@ async fn address_refresh_fails_closed_and_recovers_without_restarting_the_listen
     let reports = stats::Listeners::default();
     let stats = reports.listen("factory", address.port(), None);
     let (updates, current) = watch::channel(Backend::new(Some(first.local_addr().unwrap())));
-    let relay = tokio::spawn(serve(listener, Some(stats), FlowLimits::default(), current));
+    let relay = tokio::spawn(serve(
+        listener,
+        Some(stats),
+        FlowLimits::default(),
+        current,
+        None,
+    ));
     round_trip(&client, address, &first, b"first", b"ok").await;
     round_trip(&other, address, &first, b"other", b"ok").await;
     updates.send(Backend::new(None)).unwrap();
@@ -224,7 +255,7 @@ async fn transient_lookup_failures_preserve_sessions_then_invalidate_the_address
     let client = bind(Ipv4Addr::LOCALHOST, 0).await;
     let other = bind(Ipv4Addr::LOCALHOST, 0).await;
     let (updates, current) = watch::channel(Backend::new(Some(backend)));
-    let relay = tokio::spawn(serve(listener, None, FlowLimits::default(), current));
+    let relay = tokio::spawn(serve(listener, None, FlowLimits::default(), current, None));
     let mut buf = [0; 64];
     let mut session = None;
     for answer in [Some(backend), None, Some(backend), None, None] {

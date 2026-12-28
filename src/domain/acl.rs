@@ -5,6 +5,7 @@ use std::{collections::HashSet, net::Ipv4Addr};
 use uuid::Uuid;
 
 pub mod delivery;
+pub mod enforcement;
 
 const MAX_ENTRIES: usize = 256;
 const MAX_REPLAYS: usize = 512;
