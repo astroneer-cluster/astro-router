@@ -21,6 +21,7 @@ use crate::domain::{
     traffic::{Closed, MAX_FLOWS, PER_LISTENER},
 };
 
+mod acl;
 mod dynamic;
 mod stats;
 const MAX_DATAGRAM: usize = 65_507;
@@ -75,10 +76,10 @@ pub async fn run() -> Result<(), String> {
     let count = registry.servers().len();
     let acl = super::control::enabled("ROUTER_STATIC_IP_ACL_ENABLED")?;
     registry.check_acl(acl)?;
-    if acl {
-        return Err("static IP ACL requires a relay with enforcement support".into());
-    }
     let dynamic = super::control::enabled("ROUTER_DYNAMIC_ROUTES_ENABLED")?;
+    if acl && (dynamic || bind_endpoint) {
+        return Err("static IP ACL requires static listener mode".into());
+    }
     if dynamic && bind_endpoint {
         return Err("dynamic relay requires listener mode".into());
     }
@@ -94,6 +95,7 @@ pub async fn run() -> Result<(), String> {
     if let Some(listeners) = stats.clone() {
         reporter.spawn(listeners.report(dynamic::client()?));
     }
+    let mut managed = HashMap::new();
     for server in registry.servers() {
         let address = if bind_endpoint {
             server.endpoint
@@ -107,12 +109,29 @@ pub async fn run() -> Result<(), String> {
         target.stats = stats
             .as_ref()
             .map(|b| b.listen(&server.server_id, server.listener_port, None));
-        sockets.push((listener, target));
+        let controller = server.ip_acl_binding_id.as_ref().map(|_| {
+            let (sender, controller) = acl::channel(&server.server_id);
+            managed.insert(server.server_id.clone(), sender);
+            controller
+        });
+        sockets.push((listener, target, controller));
     }
     let limits = FlowLimits::default();
     let mut listeners = JoinSet::new();
-    for (listener, target) in sockets {
-        listeners.spawn(forward(listener, target, limits.clone()));
+    for (listener, target, controller) in sockets {
+        listeners.spawn(forward_controlled(
+            listener,
+            target,
+            limits.clone(),
+            controller,
+        ));
+    }
+    if !managed.is_empty() {
+        let client = dynamic::client()?;
+        tokio::select! {
+            result = acl::run(client, &registry, managed) => return result,
+            _ = listeners.join_next() => return Err("static listener exited".into()),
+        }
     }
     if dynamic {
         tokio::select! {
@@ -170,6 +189,15 @@ impl Backend {
 }
 
 async fn forward(listener: UdpSocket, target: Target, limits: FlowLimits) -> io::Result<()> {
+    forward_controlled(listener, target, limits, None).await
+}
+
+async fn forward_controlled(
+    listener: UdpSocket,
+    target: Target,
+    limits: FlowLimits,
+    controller: Option<acl::Controller>,
+) -> io::Result<()> {
     // One DNS lookup per listener, regardless of how many clients are joining.
     let (addresses, backend) = watch::channel(Backend::new(resolve(&target).await));
     let update_addresses = async {
@@ -181,7 +209,7 @@ async fn forward(listener: UdpSocket, target: Target, limits: FlowLimits) -> io:
         }
     };
     tokio::select! {
-        result = serve(listener, target.stats.clone(), limits, backend) => result,
+        result = serve(listener, target.stats.clone(), limits, backend, controller) => result,
         _ = update_addresses => unreachable!(),
     }
 }
@@ -193,6 +221,7 @@ struct Pending {
 }
 
 struct Flow {
+    access: acl::Access,
     upstream: UdpSocket,
     packets: Option<Arc<stats::Packets>>,
     last_client: Mutex<Instant>,
@@ -212,6 +241,7 @@ impl Flow {
         Ok((
             Self {
                 upstream: UdpSocket::from_std(socket)?,
+                access: acl::Access::default(),
                 packets,
                 last_client: Mutex::new(Instant::now()),
                 retry,
@@ -272,7 +302,9 @@ impl Flow {
     ) -> Closed {
         let retries = async {
             while let Some(packet) = pending.recv().await {
-                let send = self.upstream.send(&packet.payload);
+                let send = self
+                    .access
+                    .send(&self.upstream, peer, &packet.payload, false);
                 if !matches!(timeout(idle, send).await, Ok(Ok(_))) {
                     return Closed::SendGame;
                 }
@@ -313,7 +345,8 @@ impl Flow {
                     let Ok(len) = result else { return Closed::ReceiveGame };
                     deadline = Instant::now() + idle;
                     if let Some(p) = &self.packets { p.from_game.fetch_add(1, Relaxed); }
-                    if !matches!(timeout_at(deadline, listener.send_to(&buffer[..len], peer)).await, Ok(Ok(_))) {
+                    let send = self.access.send(&listener, peer, &buffer[..len], true);
+                    if !matches!(timeout_at(deadline, send).await, Ok(Ok(_))) {
                         return Closed::SendClient;
                     }
                     if let Some(p) = &self.packets { p.to_client.fetch_add(1, Relaxed); }
@@ -326,6 +359,7 @@ impl Flow {
 struct Session {
     flow: Arc<Flow>,
     worker: AbortHandle,
+    stopped: Option<tokio::sync::oneshot::Receiver<()>>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -361,6 +395,7 @@ async fn serve(
     stats: Option<Arc<stats::Counters>>,
     limits: FlowLimits,
     mut backend: watch::Receiver<Backend>,
+    mut controller: Option<acl::Controller>,
 ) -> io::Result<()> {
     let listener = Arc::new(listener);
     let mut flows: HashMap<SocketAddr, Session> = HashMap::new();
@@ -375,6 +410,12 @@ async fn serve(
     loop {
         tokio::select! {
             biased;
+            event = acl::event(&mut controller) => {
+                let update = event?;
+                if let Some(c) = &mut controller {
+                    c.apply(update, &mut flows, stats.as_deref()).await;
+                }
+            }
             changed = backend.changed() => {
                 if changed.is_err() { return Ok(()); }
                 let previous = target.address;
@@ -399,6 +440,9 @@ async fn serve(
             }
             result = listener.recv_from(&mut buffer) => {
                 let (len, peer) = result?;
+                if controller.as_mut().is_some_and(|c| !c.admit(peer)) {
+                    continue;
+                }
                 if let Some(session) = flows.get(&peer) {
                     if let Some(p) = &session.flow.packets {
                         p.from_client.fetch_add(1, Relaxed);
@@ -412,22 +456,37 @@ async fn serve(
                         close(&packets, Closed::Resolve);
                         continue;
                     };
-                    let Ok((flow, retries)) = Flow::connect(backend, packets.clone()) else {
+                    let Ok((mut flow, retries)) = Flow::connect(backend, packets.clone()) else {
                         close(&packets, Closed::Connect);
                         continue;
+                    };
+                    let (done, stopped) = if let Some(c) = &controller {
+                        flow.access = c.access();
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        (Some(tx), Some(rx))
+                    } else {
+                        (None, None)
                     };
                     let flow = Arc::new(flow);
                     let worker = {
                         let listener = listener.clone();
                         let flow = flow.clone();
                         let idle = limits.idle;
-                        sessions.spawn(async move { (peer, flow.serve(listener, peer, retries, idle).await) })
+                        sessions.spawn(async move {
+                            // Dropping this sender also signals cancellation during an await.
+                            let _completion = done;
+                            (peer, flow.serve(listener, peer, retries, idle).await)
+                        })
                     };
-                    flows.insert(peer, Session { flow, worker, _permit: permit });
+                    flows.insert(peer, Session { flow, worker, stopped, _permit: permit });
                 }
-                if flows[&peer].flow.send(&buffer[..len]).is_err() {
+                let flow = &flows[&peer].flow;
+                if flow.access.guarded(peer, || flow.send(&buffer[..len])).is_err() {
                     let session = flows.remove(&peer).unwrap();
                     session.worker.abort();
+                    if let Some(done) = session.stopped {
+                        let _ = done.await;
+                    }
                     close(&session.flow.packets, Closed::SendGame);
                 }
             }
