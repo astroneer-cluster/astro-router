@@ -165,6 +165,87 @@ Verify bursts on new and existing flows for exact count, order and payload in bo
 
 Keep static Service identities stable while forwarding. When changing a static reservation or replacing its Service, drain the old relay assignment before moving its address or listener to another server. Verify two isolated backend round trips with the same client under both address layouts before deployment. Verify the launcher, PlayFab registration and Steam client joins separately.
 
+### Static IP ACL contract
+
+[Cluster #152](https://github.com/astroneer-cluster/astroneeer-cluster/issues/152) coordinates this design with [API #30](https://github.com/astroneer-cluster/astro-api/issues/30) and [installer #155](https://github.com/astroneer-cluster/astroneeer-cluster/issues/155). [Router #42](https://github.com/astroneer-cluster/astro-router/issues/42) owns control and delivery. [Router #43](https://github.com/astroneer-cluster/astro-router/issues/43) owns UDP enforcement. Both are prerequisites for activating the feature. It is separate from the game's player whitelist.
+
+#### Static bindings
+
+Keep existing unannotated registries open by default. Set `ROUTER_STATIC_IP_ACL_ENABLED=true` on both control and relay for a managed installation. Use one controller and one `Recreate` relay in listener mode on the designated node. Keep dynamic delivery and leader election disabled. With the flag, require an explicit `ip_acl_path` on every static server. Reject annotated registries with the flag off.
+
+| Path | Meaning |
+| --- | --- |
+| `managed` | Direct UDP with verified source preservation. Require a unique `ip_acl_binding_id` (canonical lowercase UUID) for this assignment. Only a valid leased policy can permit traffic. |
+| `upstream` | Playit, SNAT or other rewritten sources. Filter at the source-preserving gateway. |
+| `legacy` | Explicitly retain the existing open listener during migration. |
+
+Only managed paths may have a binding ID. Drain traffic before changing an assignment. On server recreation or endpoint, listener or backend reassignment, allocate a fresh binding and seed a new policy. Keep the same binding and state through ordinary upgrades. Never reuse grants by port. Prevent ingress during any transition back to a version without enforcement.
+
+#### Operator requests
+
+Use the existing API-only mTLS socket on 8443 and the three lifecycle delegation headers. Require `operate` for reads and writes, with exactly the registered server ID. Handle these requests independently of lifecycle workers, desired replicas and checker readiness. A stopped world remains editable. Never start it to apply an ACL.
+
+| Request under `/servers/{id}/ip-acl` | Body |
+| --- | --- |
+| `GET` | Empty |
+| `POST /entries` | `{"cidr":"192.0.2.45","expires_at":null}` |
+| `DELETE /entries/{entry_id}` | Empty |
+| `PUT /mode` | `{"mode":"allowlist"}` or `{"mode":"open"}` |
+
+Reject queries, unexpected fields, duplicate fields and bodies over 4096 bytes. POST and PUT use `application/json` with optional UTF-8 charset. Mutations require a single lifecycle-format `Idempotency-Key` and one `If-Match` of the form `"<binding_id>:<desired_revision>"` constructed from the last read. Reject wildcards and lists. Send `Cache-Control: no-store` on all responses. Omit ETag because acknowledgement state changes independently.
+
+Normalize strict dotted-decimal IPv4 to `/32` or mask host bits for a decimal prefix of 1–32. Reject leading zeroes, IPv6 and `/0`. Allow overlapping networks but only one entry per normalized CIDR. Limit each binding to 256 entries. Assign stable canonical lowercase UUIDs. Omitted or null expiry means no expiry. Otherwise require a future UTC whole second in `YYYY-MM-DDTHH:MM:SSZ` form. Keep expired entries visible and counted until removed. Retain entries across mode changes.
+
+Return the full current view on success. For example, after a change awaiting a relay:
+
+```json
+{"server_id":"factory","binding_id":"8f001a53-296c-40fe-aee0-227c95a536c9","listener_port":8777,"mode":"allowlist","entries":[{"entry_id":"c723b144-b90c-40b6-8b67-04c3d175b698","cidr":"192.0.2.45/32","expires_at":null}],"desired_revision":2,"applied_revision":null,"status":"pending"}
+```
+
+GET returns 200. For an unmanaged registration return `status: "unsupported"`, its server ID and listener, empty entries and null binding, mode and revisions. A successful mutation returns 200 for `applied` or 202 for `pending` or `failed`. Only `applied` has a non-null applied revision, equal to the desired revision. A failed propagation leaves the committed state available for subsequent delivery.
+
+Return JSON errors with one `code` field. Never include addresses, headers, storage contents or internal errors.
+
+| HTTP | Code |
+| --- | --- |
+| 400 | `invalid_acl_request` (including malformed entry ID or precondition), `invalid_idempotency_key` |
+| 403 | `forbidden` for invalid delegation or insufficient permission |
+| 404 | `not_found` for an unknown static server or missing entry |
+| 405 | `method_not_allowed` with the route's allowed method |
+| 409 | `acl_unsupported` for unmanaged writes, `acl_conflict` for duplicate CIDR or entry capacity, `idempotency_conflict` for divergent reuse |
+| 412 | `stale_revision` for stale binding or revision |
+| 413 | `payload_too_large` |
+| 428 | `precondition_required` for absent If-Match |
+| 503 | `upstream_unavailable` for invalid or unavailable storage, exhausted replay space or ambiguous persistence |
+
+#### Durable state
+
+Precreate `astro-router-acl-{id}` in `astro-router` for each managed server. Grant only control named ConfigMap `get` and `update` using `resourceNames`. Seed `data["acl.json"]` once, for example:
+
+```json
+{"server_id":"factory","binding_id":"8f001a53-296c-40fe-aee0-227c95a536c9","listener_port":8777,"mode":"allowlist","entries":[],"desired_revision":1,"replays":[]}
+```
+
+Validate the complete record against the static binding on every read. Never recreate missing data or default to open on error. Commit edits and replay records together with a `resourceVersion` precondition. Reevaluate conflicts from fresh state. Each change increments the desired revision once within 1–9007199254740991. A same-mode PUT records a replay without incrementing the revision.
+
+Retain up to 512 accepted requests per binding for 24 hours. Match the delegated actor and key before rejecting stale preconditions or elapsed expiry. Compare the normalized target, body and If-Match with the accepted request. An identical retry reads the current view without another write if its resulting revision is current. Return 412 if superseded. Reject divergent reuse with 409. Keep serving replays at capacity.
+
+#### Relay delivery and evidence
+
+Reuse the private relay mTLS identity, headers and trust roots on 8445 described in [single-node route delivery](#single-node-route-delivery). No public port or relay Kubernetes token is needed. Grant control Pod `get` in `astro-router` without list or writes. Require the live, non-terminating relay Pod's name, UID, label, ServiceAccount and direct peer IP. Verify its designated node selector against `ROUTER_SINGLE_NODE_HOSTNAME`, its running relay container identity and the UDP hostPort and containerPort for each managed listener. Only the pinned singleton may serve these hostPorts. A Service's ready EndpointSlices alone cannot prove hostPort coverage.
+
+1. `GET /internal/relay/ip-acls` returns `snapshot_id`, a one-use `receipt`, `ttl_ms: 15000` and a complete `policies` array. Each item contains `server_id`, `binding_id`, `endpoint`, `listener_port`, `game_service_port`, `mode`, `entries` and `desired_revision`. Verify all route fields against the immutable local registry. Omit unavailable policies to withdraw their listeners. Reject malformed, duplicate, foreign or regressing data.
+2. Apply the snapshot and finish revocations before sending `POST /internal/relay/ip-acls/{snapshot_id}/ack` with `{"receipt":"<receipt>"}`. Return 204 for a fresh receipt bound to the same live relay instance and current snapshot. Reject stale, reused, expired or foreign receipts. Use monotonic lease time from before the GET and deduct the five-second GET timeout from the controller's evidence lifetime. A failed refresh cannot extend the lease.
+3. Require at least one ready relay and fresh coverage of the exact current binding and policy from every eligible serving relay. Revalidate the live instance for status. Withhold applied status for 15 seconds after control restart or relay replacement to outlive any previous lease. Missing, partial or stale coverage yields pending, then failed after 15 seconds from the first pending observation for that revision. Reset on fresh full coverage, a new revision or control restart.
+
+#### UDP enforcement and verification
+
+Check the observed IPv4 source immediately after each receive and before flow lookup, allocation or forwarding. Open mode admits all sources on the assigned route. Allowlist mode requires at least one unexpired match. An empty list denies all. For managed paths reject traffic in both directions on cold start, missing or invalid policy, binding mismatch or lease expiry, including while waiting for control recovery.
+
+Recheck queued sends and replies. On revocation, expiry or withdrawal, discard affected packets, stop the corresponding workers and release permits before acknowledging application. Keep other worlds and still-authorized flows active. Preserve flow caps, ordering and startup traffic for admitted clients. Expose aggregate admitted, denied and expiry counters and applied revision without source addresses or payloads.
+
+Test two independent worlds, concurrent edits, stale requests and receipts, ambiguous writes and retries after restart, changed Pod and container identities, entry and lease deadlines, unavailable state, reassigned listeners, CIDR boundaries and overlapping entries. Require zero denied backend datagrams and zero post-revocation replies, including queued work. Verify admitted traffic on the other world during failures. Record isolated UDP, actual K3s, source preservation and Steam verification separately in [orchestrator #38](https://github.com/astroneer-cluster/orchestrator/issues/38).
+
 ### Offline reservation check
 
 Before migrating an inventory or enabling a new ingress profile, run the following check with the registration name, Kubernetes UID and expected `status.routeRevision`. Supply the decoded `reservations.json` value of the reservations ConfigMap. Use the same static registry as the running relay.
