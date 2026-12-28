@@ -14,7 +14,10 @@ fn capabilities_reports_terminating_registration_support_without_cluster_access(
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"skip-terminating-registrations/v1\nstatic-ip-acl/v1\n");
+    assert_eq!(
+        output.stdout,
+        b"skip-terminating-registrations/v1\nstatic-ip-acl/v1\n"
+    );
     assert!(output.stderr.is_empty());
 }
 
