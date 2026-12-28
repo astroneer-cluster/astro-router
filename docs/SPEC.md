@@ -75,7 +75,9 @@ Persist the intent, operation ID, deadline, request associations, retry status a
 
 Reconcile from the latest state on restart. Only update the registered StatefulSet's `scale` subresource to zero or one, with a current version and a safe PVC retention policy. Let the platform perform graceful termination and wait for the Pod to disappear. A running StatefulSet already requesting a game needs a fresh matching probe for completion. Wait for Kubernetes during rescheduling or container recovery. Keep a checker-only outage separate from the game state. Startup has a 15-minute deadline and stopping has a five-minute deadline.
 
-Use automatic recovery for `always_on`. Preserve explicit stop across process restarts. Keep `on_demand` idle until an explicit start. Bound recovery attempts and back off on transient failures. To enter maintenance, quiesce the controller and update intent to `maintenance` in the named ConfigMap. Clear it with another explicit edit to `automatic` or `stopped` before resuming normal control. Preserve the operation history when editing intent. A maintenance interruption ends an outstanding operation. Keep one writer in the standard deployment.
+Use automatic recovery for `always_on`. Preserve explicit stop across process restarts. A stopped `on_demand` server waits for an explicit start request, including the initial request from `astro-api` after route installation during provisioning. Incoming game traffic never starts a server. An empty player list or a period without traffic never stops one.
+
+Bound recovery attempts and back off on transient failures. To enter maintenance, quiesce the controller and update intent to `maintenance` in the named ConfigMap. Clear it with another explicit edit to `automatic` or `stopped` before resuming normal control. Preserve the operation history when editing intent. A maintenance interruption ends an outstanding operation. Keep one writer in the standard deployment.
 
 The [cluster lifecycle tests](https://github.com/astroneer-cluster/astroneeer-cluster/issues/4) verified world saving, PVC retention and restoration on one node. The [shared operation contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#single-controller-lifecycle) covers API delegation and deployment.
 
@@ -127,7 +129,7 @@ Run this check by hand with `astro-router check-readiness <server-id> <pod-uid> 
 
 ## UDP contract
 
-The routing table uses the external `IP:port` or the unique relay listener port that the load balancer maps it to. Two DNS names pointing to the same IP and `8777/UDP` are indistinguishable to the router. With different destination IPs, both servers can use public `8777/UDP` and map it to different internal Service ports. Forward client datagrams unchanged and apply per-server and per-client flow tracking and idle limits.
+The routing table uses the external `IP:port` or the unique relay listener port that the load balancer maps it to. Two DNS names pointing to the same IP and `8777/UDP` are indistinguishable to the router. With different destination IPs, both servers can use public `8777/UDP` and map it to different internal Service ports. Forward client datagrams unchanged and apply per-server and per-client flow tracking and idle limits. An idle timeout closes only the affected UDP flow.
 
 ### Optional relay diagnostics
 
@@ -335,10 +337,7 @@ The API stores the first operation ID in `status.startupOperationId`. Compare th
 
 ## Open contracts
 
-These points must be settled before the features are built.
-
 - **Local Compose control ([#9](https://github.com/astroneer-cluster/astro-router/issues/9)).** Check whether `checked_at` in the checker's Unix `/status` guarantees when the collection of a sample began. If it does not, the checker has to offer compatible metadata, so that a sample from before a restart is not accepted.
-- **Idle shutdown ([#11](https://github.com/astroneer-cluster/astro-router/issues/11)).** `/players` is a cached array without a time, and `/operations/{id}` shows only operations of the caller. The router needs fresh samples of the current instance and the information whether any operation is queued or running. Keep an idle stop and an explicit stop by an operator apart, and test both.
 
 ## Source boundaries and verification
 
