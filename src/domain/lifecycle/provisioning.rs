@@ -40,6 +40,7 @@ impl Slot {
             operations: Vec::new(),
             attempts: 0,
             retry_at: 0,
+            recovery: None,
         };
         lifecycle.submit(PROVISIONER, &binding.key(), Action::Start, now)?;
         let first = &mut lifecycle.operations[0];
@@ -54,6 +55,7 @@ impl Slot {
 
     pub fn matches(&self, id: &str, binding: &Binding, recorded: Option<&str>) -> bool {
         self.lifecycle.valid_for(id)
+            && self.lifecycle.recovery.is_none()
             && &self.binding == binding
             && self.lifecycle.operations.iter().skip(1).all(|r| !r.initial)
             && self

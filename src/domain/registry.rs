@@ -7,6 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use super::valid_server_id;
 
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryPolicy {
+    pub authority: String,
+    pub max_age_seconds: u32,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AclPath {
@@ -35,6 +42,8 @@ pub struct Server {
     pub(crate) ip_acl_path: Option<AclPath>,
     #[serde(default, deserialize_with = "super::present")]
     pub(crate) ip_acl_binding_id: Option<String>,
+    #[serde(default, deserialize_with = "super::present")]
+    pub(crate) recovery: Option<RecoveryPolicy>,
 }
 
 fn default_game_service_port() -> u16 {
@@ -62,6 +71,11 @@ impl Registry {
             .iter()
             .any(|server| server.ip_acl_path.is_some());
         for server in config.servers {
+            if server.recovery.as_ref().is_some_and(|policy| {
+                !super::valid_key(&policy.authority) || policy.max_age_seconds == 0
+            }) {
+                return Err("invalid recovery policy");
+            }
             if server.ip_acl_path.is_some() != annotated
                 || (server.ip_acl_path == Some(AclPath::Managed))
                     != server.ip_acl_binding_id.is_some()

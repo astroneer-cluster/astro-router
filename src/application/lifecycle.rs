@@ -2,11 +2,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Mutex;
 
-use super::{Health, Unavailable, Workload, Workloads, read_status};
+use super::{Health, ServerStatus, Unavailable, Workload, Workloads, read_status};
 use crate::domain::{
-    lifecycle::{Action, Actual, Intent, Operation, Reject, State},
+    lifecycle::{
+        Action, Actual, Intent, Operation, Reject, State,
+        recovery::{Evidence, History, Mount},
+    },
     registry::Server,
 };
+
+mod recovery;
+
+pub struct Snapshot {
+    pub evidence: Evidence,
+    pub mount: Option<Mount>,
+}
 
 pub trait Platform: Workloads {
     type Version: Send;
@@ -25,6 +35,26 @@ pub trait Platform: Workloads {
         server: &Server,
         action: Action,
     ) -> impl Future<Output = Result<(), Unavailable>> + Send;
+
+    // The Kubernetes deployment has no authenticated provider yet (#42).
+    // Never infer a grant from the Lease, a Pod or a VolumeAttachment.
+    fn recovery(
+        &self,
+        _server: &Server,
+        _history: &History,
+    ) -> impl Future<Output = Result<Snapshot, Unavailable>> + Send {
+        std::future::ready(Err(Unavailable))
+    }
+
+    // The provider must enforce the current generation and leadership at
+    // attachment and write enablement even if this request times out.
+    fn start_replacement(
+        &self,
+        _server: &Server,
+        _history: &History,
+    ) -> impl Future<Output = Result<(), Unavailable>> + Send {
+        std::future::ready(Err(Unavailable))
+    }
 }
 
 pub(crate) fn now() -> i64 {
@@ -45,6 +75,18 @@ pub enum SubmissionError {
 pub struct Lifecycle(Mutex<()>);
 
 impl Lifecycle {
+    pub async fn status<'a>(
+        platform: &impl Platform,
+        server: &'a Server,
+        checker: &impl Health,
+    ) -> Result<ServerStatus<'a>, Unavailable> {
+        if server.recovery.is_none() {
+            return read_status(server, platform, checker).await;
+        }
+        let (mut state, _) = platform.load(server).await?;
+        recovery::observe(platform, server, checker, &mut state).await
+    }
+
     pub async fn submit(
         &self,
         platform: &impl Platform,
@@ -99,9 +141,17 @@ impl Lifecycle {
         if state.intent == Intent::Maintenance {
             state.interrupt(now());
         } else if let Some(action) = state.target(server.policy) {
-            let actual = observe(platform, server, checker, action)
-                .await
-                .unwrap_or(Actual::Unavailable);
+            let actual = if action == Action::Start && server.recovery.is_some() {
+                // A hold must respect the deadline without spending scale attempts.
+                recovery::observe(platform, server, checker, &mut state)
+                    .await
+                    .map(actual)
+                    .unwrap_or(Actual::Unready)
+            } else {
+                observe(platform, server, checker, action)
+                    .await
+                    .unwrap_or(Actual::Unavailable)
+            };
             scale = state.advance(action, actual, now());
         }
         // The observation may have raced a new request. A stale resourceVersion
@@ -110,7 +160,11 @@ impl Lifecycle {
             let _guard = self.0.lock().await;
             platform.save(server, &state, version).await?;
             if let Some(action) = scale {
-                platform.scale(server, action).await?;
+                if action == Action::Start && server.recovery.is_some() {
+                    recovery::start(platform, server, &state).await?;
+                } else {
+                    platform.scale(server, action).await?;
+                }
             }
         }
         Ok(())
@@ -130,14 +184,17 @@ async fn observe(
             Workload::Starting | Workload::Running(_) => Actual::Unready,
         });
     }
-    let status = read_status(server, platform, checker).await?;
-    Ok(match status.observed_state {
+    read_status(server, platform, checker).await.map(actual)
+}
+
+fn actual(status: ServerStatus<'_>) -> Actual {
+    match status.observed_state {
         "stopped" => Actual::Stopped,
         "stopping" => Actual::Stopping,
         "starting" => Actual::Starting,
         "ready" => Actual::Ready,
         _ => Actual::Unready,
-    })
+    }
 }
 
 #[cfg(test)]

@@ -36,12 +36,14 @@ struct Target {
 }
 
 impl Target {
-    fn registered(server: &Server) -> Self {
-        Self {
+    fn registered(server: &Server) -> Option<Self> {
+        // Without authenticated grant delivery, reserve the endpoint in the
+        // registry but withhold its forwarding socket.
+        server.recovery.is_none().then(|| Self {
             host: format!("{}-game.astro-servers.svc", server.server_id),
             port: server.game_service_port,
             stats: None,
-        }
+        })
     }
 }
 
@@ -97,6 +99,9 @@ pub async fn run() -> Result<(), String> {
     }
     let mut managed = HashMap::new();
     for server in registry.servers() {
+        let Some(mut target) = Target::registered(server) else {
+            continue;
+        };
         let address = if bind_endpoint {
             server.endpoint
         } else {
@@ -105,7 +110,6 @@ pub async fn run() -> Result<(), String> {
         let listener = UdpSocket::bind(address)
             .await
             .map_err(|error| format!("cannot bind relay listener {address} ({error})"))?;
-        let mut target = Target::registered(server);
         target.stats = stats
             .as_ref()
             .map(|b| b.listen(&server.server_id, server.listener_port, None));
@@ -117,6 +121,9 @@ pub async fn run() -> Result<(), String> {
         sockets.push((listener, target, controller));
     }
     let limits = FlowLimits::default();
+    if sockets.is_empty() && !dynamic {
+        return Err("no static listener has a supported delivery path".into());
+    }
     let mut listeners = JoinSet::new();
     for (listener, target, controller) in sockets {
         listeners.spawn(forward_controlled(

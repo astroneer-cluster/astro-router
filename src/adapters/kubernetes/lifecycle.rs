@@ -57,7 +57,15 @@ impl Platform for Kubernetes {
             .get(state_url(id), &token().await?)
             .await?
             .ok_or(Unavailable)?;
-        Ok((load_state(id, &cm)?, cm))
+        let state = load_state(id, &cm)?;
+        if state
+            .recovery
+            .as_ref()
+            .is_some_and(|history| Some(&history.policy) != server.recovery.as_ref())
+        {
+            return Err(Unavailable);
+        }
+        Ok((state, cm))
     }
 
     async fn save(&self, server: &Server, state: &State, mut cm: Value) -> Result<(), Unavailable> {
@@ -70,6 +78,9 @@ impl Platform for Kubernetes {
     }
 
     async fn scale(&self, server: &Server, action: Action) -> Result<(), Unavailable> {
+        if action == Action::Start && server.recovery.is_some() {
+            return Err(Unavailable);
+        }
         let token = token().await?;
         let id = &server.server_id;
         let set = self.get(set_url(id), &token).await?.ok_or(Unavailable)?;

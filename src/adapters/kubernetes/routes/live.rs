@@ -258,6 +258,7 @@ impl View {
                 game_service_port: second.game_service_port,
                 ip_acl_path: None,
                 ip_acl_binding_id: None,
+                recovery: None,
             },
         })
     }

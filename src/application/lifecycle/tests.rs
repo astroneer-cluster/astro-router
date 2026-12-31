@@ -6,6 +6,8 @@ use std::sync::{
 use super::*;
 use crate::domain::{CheckerStatus, GameInstance, lifecycle::Phase, registry::Registry};
 
+mod recovery;
+
 struct Fake {
     state: Lock<State>,
     scale_calls: AtomicUsize,
@@ -54,6 +56,58 @@ impl Health for Checker {
         }))
         .unwrap())
     }
+}
+
+const PROTECTED: &str = r#"{"servers":[{"server_id":"factory","policy":"always_on",
+    "endpoint":"192.0.2.1:8777","listener_port":18777,
+    "recovery":{"authority":"storage-a","max_age_seconds":15}}]}"#;
+
+#[tokio::test]
+async fn missing_writer_history_holds_automatic_and_manual_starts_until_deadline() {
+    let registry = Registry::parse(PROTECTED).unwrap();
+    let server = registry.get("factory").unwrap();
+    let platform = Fake {
+        state: Lock::new(
+            serde_json::from_str(r#"{"server_id":"factory","intent":"automatic","operations":[]}"#)
+                .unwrap(),
+        ),
+        scale_calls: AtomicUsize::new(0),
+    };
+    let worker = Lifecycle::default();
+    worker
+        .reconcile(&platform, server, &Checker(true))
+        .await
+        .unwrap();
+    let id = worker
+        .submit(&platform, server, "actor", "start", Action::Start)
+        .await
+        .unwrap()
+        .operation_id;
+    worker
+        .reconcile(&platform, server, &Checker(true))
+        .await
+        .unwrap();
+    assert_eq!(platform.scale_calls.load(Ordering::Relaxed), 0);
+    assert!(
+        read_status(server, &platform, &Checker(true))
+            .await
+            .is_err()
+    );
+    let mut saved = serde_json::to_value(&*platform.state.lock().unwrap()).unwrap();
+    assert_eq!(saved["attempts"], 0);
+    saved["operations"][0]["deadline"] = 1.into();
+    *platform.state.lock().unwrap() = serde_json::from_value(saved).unwrap();
+    worker
+        .reconcile(&platform, server, &Checker(true))
+        .await
+        .unwrap();
+    let operation = worker
+        .lookup(&platform, server, "actor", &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(operation.reason.as_deref(), Some("startup_timeout"));
+    assert_eq!(platform.scale_calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
