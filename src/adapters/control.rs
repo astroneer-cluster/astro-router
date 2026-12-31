@@ -268,7 +268,7 @@ impl<W: Platform, C: Health> Control<W, C> {
         if req.method() != Method::GET {
             return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response();
         }
-        match read_status(server, &self.workloads, &self.checker).await {
+        match Lifecycle::status(&self.workloads, server, &self.checker).await {
             Ok(status) => ([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response(),
             Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
         }

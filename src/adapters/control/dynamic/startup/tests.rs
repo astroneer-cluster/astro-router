@@ -43,6 +43,7 @@ fn fixture() -> (View, String) {
             game_service_port: 35769,
             ip_acl_path: None,
             ip_acl_binding_id: None,
+            recovery: None,
         },
         slot: data["slotId"].as_str().unwrap().into(),
         binding,

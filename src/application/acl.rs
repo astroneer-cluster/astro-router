@@ -135,7 +135,7 @@ impl<S: Store> Control<S> {
         for server in self
             .registry
             .servers()
-            .filter(|s| s.ip_acl_binding_id.is_some())
+            .filter(|s| s.ip_acl_binding_id.is_some() && s.recovery.is_none())
         {
             let store = self.store.clone();
             let server = server.clone();

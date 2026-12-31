@@ -45,6 +45,18 @@ pub async fn read_status<'a>(
     workloads: &impl Workloads,
     checker: &impl Health,
 ) -> Result<ServerStatus<'a>, Unavailable> {
+    if server.recovery.is_some() {
+        return Err(Unavailable);
+    }
+    probe(server, workloads, checker, workloads.read(server).await?).await
+}
+
+async fn probe<'a>(
+    server: &'a Server,
+    workloads: &impl Workloads,
+    checker: &impl Health,
+    mut workload: Workload,
+) -> Result<ServerStatus<'a>, Unavailable> {
     let result = |desired_state, observed_state, reason, checked_at| ServerStatus {
         server_id: &server.server_id,
         policy: server.policy,
@@ -54,7 +66,6 @@ pub async fn read_status<'a>(
         checked_at,
         ready_instance: None,
     };
-    let mut workload = workloads.read(server).await?;
     let mut sample = None;
     if let Workload::Running(game) = &workload {
         let response = checker.status(game).await;

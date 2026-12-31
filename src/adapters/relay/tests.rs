@@ -1,5 +1,22 @@
 use super::*;
 
+#[test]
+fn a_held_registration_reserves_its_listener_without_affecting_another_world() {
+    let registry = Registry::parse(
+        r#"{"servers":[
+        {"server_id":"factory","policy":"always_on","endpoint":"192.0.2.1:8777",
+         "listener_port":18777,"recovery":{"authority":"storage-a","max_age_seconds":15}},
+        {"server_id":"second","policy":"always_on","endpoint":"192.0.2.2:8777",
+         "listener_port":18778}
+    ]}"#,
+    )
+    .unwrap();
+    assert_eq!(registry.servers().len(), 2);
+    assert!(Target::registered(registry.get("factory").unwrap()).is_none());
+    let peer = Target::registered(registry.get("second").unwrap()).unwrap();
+    assert_eq!(peer.host, "second-game.astro-servers.svc");
+}
+
 #[tokio::test]
 async fn managed_cold_start_drops_before_allocation() {
     let listener = bind(Ipv4Addr::LOCALHOST, 0).await;
@@ -381,10 +398,10 @@ async fn forwards_to_the_registered_game_port_and_defaults_existing_routes_to_87
          "listener_port":port, "game_service_port":port},
         {"server_id":"second","policy":"on_demand","endpoint":"192.0.2.2:8777","listener_port":18778}
     ]}).to_string()).unwrap();
-    let legacy = Target::registered(registry.get("second").unwrap());
+    let legacy = Target::registered(registry.get("second").unwrap()).unwrap();
     assert_eq!(legacy.host, "second-game.astro-servers.svc");
     assert_eq!(legacy.port, 8777);
-    let mut target = Target::registered(registry.get("factory").unwrap());
+    let mut target = Target::registered(registry.get("factory").unwrap()).unwrap();
     assert_eq!(target.host, "factory-game.astro-servers.svc");
     assert_eq!(target.port, port);
     // Substitute only the Kubernetes DNS name with the loopback backend.

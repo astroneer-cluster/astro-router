@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use super::registry::Policy;
 pub mod provisioning;
+pub mod recovery;
 
 const MAX_ASSOCIATIONS: usize = 512;
 const RETENTION: i64 = 24 * 60 * 60;
@@ -77,6 +78,12 @@ pub struct State {
     attempts: u8,
     #[serde(default)]
     retry_at: i64,
+    #[serde(
+        default,
+        deserialize_with = "super::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recovery: Option<recovery::History>,
 }
 
 #[derive(Debug)]
@@ -109,7 +116,13 @@ pub fn valid_operation_id(id: &str) -> bool {
 
 impl State {
     pub fn valid_for(&self, id: &str) -> bool {
-        if self.server_id != id || self.attempts > MAX_ATTEMPTS {
+        if self.server_id != id
+            || self.attempts > MAX_ATTEMPTS
+            || self
+                .recovery
+                .as_ref()
+                .is_some_and(|history| !history.valid_for(id))
+        {
             return false;
         }
         let mut ids = HashSet::new();
@@ -165,6 +178,15 @@ impl State {
             .last()
             .map(|r| &r.operation)
             .filter(|op| op.state.active())
+    }
+
+    pub fn permits_recovery(&self, now: i64) -> bool {
+        matches!(self.intent, Intent::Automatic | Intent::Running)
+            && (!self.exhausted() || self.active().is_some() || self.retry_at > now)
+            && self
+                .operations
+                .last()
+                .is_none_or(|record| !record.operation.state.active() || record.deadline > now)
     }
 
     pub fn submit(
@@ -281,6 +303,7 @@ impl State {
                 };
                 self.complete(Phase::Failed, reason, now);
                 self.attempts = MAX_ATTEMPTS;
+                self.retry_at = 0;
                 return None;
             }
             record.operation.state = Phase::Running;

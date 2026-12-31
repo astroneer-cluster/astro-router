@@ -116,6 +116,33 @@ fn candidate_requires_a_pod_uid_and_distinguishes_restarts_in_one_pod() {
 #[derive(Default)]
 struct TestCluster(std::sync::Mutex<Option<State>>);
 
+#[tokio::test]
+async fn protected_status_fails_closed_with_missing_evidence_including_read_only_control() {
+    for enabled in [false, true] {
+        let registry = Registry::parse(
+            r#"{"servers":[
+            {"server_id":"factory","policy":"always_on","endpoint":"192.0.2.1:8777",
+            "listener_port":18777,"recovery":{"authority":"storage-a","max_age_seconds":15}}
+        ]}"#,
+        )
+        .unwrap();
+        let state =
+            serde_json::from_str(r#"{"server_id":"factory","intent":"automatic","operations":[]}"#)
+                .unwrap();
+        let app = Control::new(
+            registry,
+            TestCluster(std::sync::Mutex::new(Some(state))),
+            TestCluster::default(),
+            enabled,
+        );
+        let req = Request::builder()
+            .uri("/servers/factory")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(app.handle(req).await.status(), 503);
+    }
+}
+
 impl Platform for TestCluster {
     type Version = ();
     async fn load(&self, _: &Server) -> Result<(State, ()), Unavailable> {
