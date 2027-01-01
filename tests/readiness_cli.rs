@@ -25,6 +25,22 @@ fn control_requires_configuration_at_startup() {
 }
 
 #[test]
+fn an_explicit_recovery_profile_requires_opt_in_and_a_known_name() {
+    for (enabled, profile) in [("false", "longhorn-qemu"), ("true", "longhorn")] {
+        let response = router()
+            .arg("relay")
+            .env_clear()
+            .env("ROUTER_REGISTRY_FILE", "tests/fixtures/registry.json")
+            .env("ROUTER_RECOVERY_ENABLED", enabled)
+            .env("ROUTER_RECOVERY_PROFILE", profile)
+            .output()
+            .unwrap();
+        assert_eq!(response.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&response.stderr).contains("ROUTER_RECOVERY_PROFILE"));
+    }
+}
+
+#[test]
 fn rejects_bad_arguments_before_loading_credentials() {
     let response = router()
         .args([

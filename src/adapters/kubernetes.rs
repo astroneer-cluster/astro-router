@@ -23,29 +23,54 @@ const MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Kubernetes {
     client: Client,
+    lease_retry: Option<Client>,
     leadership: Option<election::Permit>,
     provider: Option<recovery::Provider>,
 }
 
+#[derive(Debug)]
+enum RequestError {
+    Transient,
+    Conflict,
+    Invalid,
+}
+
+impl RequestError {
+    fn status(code: StatusCode) -> Self {
+        match code {
+            StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT => Self::Transient,
+            StatusCode::CONFLICT => Self::Conflict,
+            _ => Self::Invalid,
+        }
+    }
+}
+
 impl Kubernetes {
-    pub fn in_cluster() -> Result<Self, &'static str> {
+    fn api_client() -> Result<reqwest::ClientBuilder, &'static str> {
         let pem = fs::read(format!("{SERVICE_ACCOUNT}/ca.crt"))
             .map_err(|_| "cannot read Kubernetes CA")?;
         let roots = Certificate::from_pem_bundle(&pem)
             .ok()
             .filter(|roots| !roots.is_empty())
             .ok_or("invalid Kubernetes CA")?;
-        let client = Client::builder()
+        Ok(Client::builder()
             .tls_certs_only(roots)
             .https_only(true)
             .redirect(redirect::Policy::none())
             .no_proxy()
             .timeout(REQUEST_TIMEOUT)
-            .retry(reqwest::retry::never())
+            .retry(reqwest::retry::never()))
+    }
+
+    pub fn in_cluster() -> Result<Self, &'static str> {
+        let client = Self::api_client()?
             .build()
             .map_err(|_| "invalid Kubernetes client configuration")?;
         Ok(Self {
             client,
+            lease_retry: None,
             leadership: None,
             provider: None,
         })
@@ -56,45 +81,64 @@ impl Kubernetes {
         url: String,
         token: &str,
     ) -> Result<Option<T>, Unavailable> {
-        let mut response = self
-            .client
+        Self::get_once(&self.client, &url, token)
+            .await
+            .map_err(|_| Unavailable)
+    }
+
+    async fn get_once<T: DeserializeOwned>(
+        client: &Client,
+        url: &str,
+        token: &str,
+    ) -> Result<Option<T>, RequestError> {
+        let mut response = client
             .get(url)
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|_| Unavailable)?;
+            .map_err(|_| RequestError::Transient)?;
         match response.status() {
             StatusCode::NOT_FOUND => return Ok(None),
             StatusCode::OK => {}
-            _ => return Err(Unavailable),
+            code => return Err(RequestError::status(code)),
         }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| Unavailable)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| RequestError::Transient)?
+        {
             if chunk.len() > MAX_RESOURCE_BYTES - body.len() {
-                return Err(Unavailable);
+                return Err(RequestError::Invalid);
             }
             body.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&body)
             .map(Some)
-            .map_err(|_| Unavailable)
+            .map_err(|_| RequestError::Invalid)
     }
 }
 
 impl Kubernetes {
     async fn put(&self, url: String, body: &Value, token: &str) -> Result<(), Unavailable> {
+        self.put_once(&url, body, token)
+            .await
+            .map_err(|_| Unavailable)
+    }
+
+    async fn put_once(&self, url: &str, body: &Value, token: &str) -> Result<(), RequestError> {
         let response = self
             .client
             .put(url)
             .bearer_auth(token)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(body).map_err(|_| Unavailable)?)
+            .body(serde_json::to_vec(body).map_err(|_| RequestError::Invalid)?)
             .send()
             .await
-            .map_err(|_| Unavailable)?;
+            .map_err(|_| RequestError::Transient)?;
         // Conflicts and ambiguous writes are resolved by a fresh read on retry.
         if response.status() != reqwest::StatusCode::OK {
-            return Err(Unavailable);
+            return Err(RequestError::status(response.status()));
         }
         Ok(())
     }

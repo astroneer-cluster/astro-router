@@ -9,13 +9,9 @@ use tokio::{net::UdpSocket, sync::oneshot, task::JoinSet, time::sleep};
 
 const URL: &str = "https://astro-router-control.astro-router.svc:8445/internal/relay/recovery";
 
-async fn fetch(client: &Client, server: &Server) -> Option<(Route, Instant)> {
+async fn fetch(client: &Client, server: &Server, url: &str) -> Option<(Route, Instant)> {
     let started = Instant::now();
-    let mut response = client
-        .get(format!("{URL}/{}", server.server_id))
-        .send()
-        .await
-        .ok()?;
+    let mut response = client.get(url).send().await.ok()?;
     if response.status() != StatusCode::OK {
         return None;
     }
@@ -68,8 +64,9 @@ async fn listen(
 ) -> Result<(), String> {
     let mut previous: Option<Route> = None;
     let mut active: Option<Active> = None;
+    let url = format!("{URL}/{}", server.server_id);
     loop {
-        let next = fetch(&client, &server)
+        let next = fetch(&client, &server, &url)
             .await
             .filter(|(route, _)| previous.as_ref().is_none_or(|old| route.follows(old)));
         let renewal = next
@@ -137,6 +134,52 @@ pub(super) async fn run(registry: &Registry, bind_endpoint: bool) -> Result<(), 
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn an_unavailable_refresh_withdraws_until_a_fresh_controller_responds() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let registry = Registry::parse(
+            r#"{"servers":[{"server_id":"factory","policy":"always_on",
+            "endpoint":"192.0.2.1:18777","listener_port":18777,"game_service_port":18777,
+            "recovery":{"authority":"storage","max_age_seconds":15}}]}"#,
+        )
+        .unwrap();
+        let server = registry.get("factory").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/internal/relay/recovery/factory",
+            listener.local_addr().unwrap()
+        );
+        let responder = tokio::spawn(async move {
+            let fresh =
+                json!({"server_id":"factory","authority":"storage","endpoint":"192.0.2.1:18777",
+                "listener_port":18777,"game_service_port":18777,"pod_uid":"pod-b",
+                "ip":"10.42.0.22","generation":2,"ttl_ms":1500})
+                .to_string();
+            for (status, body) in [("503 Service Unavailable", ""), ("200 OK", fresh.as_str())] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        assert!(fetch(&client, server, &url).await.is_none());
+        let (grant, _) = fetch(&client, server, &url).await.unwrap();
+        assert_eq!(grant.pod_uid, "pod-b");
+        responder.await.unwrap();
+    }
 
     #[test]
     fn protected_routes_bind_the_registration_generation_and_pod_ip() {

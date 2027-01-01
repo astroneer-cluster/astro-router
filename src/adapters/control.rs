@@ -90,20 +90,20 @@ pub async fn run() -> Result<(), String> {
     let checker = CheckerClient::from_env()?;
     let mut kube = Kubernetes::in_cluster()?;
     let election = enabled("ROUTER_LEADER_ELECTION")?;
-    let recovery = enabled("ROUTER_RECOVERY_ENABLED")?;
-    if recovery {
+    let recovery = super::RecoveryProfile::configured()?;
+    if let Some(profile) = recovery {
         registry.check_recovery(enabled("ROUTER_DYNAMIC_ROUTES_ENABLED")?)?;
         if !election {
             return Err("protected recovery requires leader election".into());
         }
-        kube.configure_provider(&registry)?;
+        kube.configure_provider(&registry, profile)?;
     }
     let leadership = if election {
         if !lifecycle {
             return Err("leader election requires lifecycle control".into());
         }
         let pod = env::var("ROUTER_POD_UID").map_err(|_| "ROUTER_POD_UID is required")?;
-        let node = if recovery {
+        let node = if recovery.is_some() {
             None
         } else {
             Some(
@@ -138,17 +138,18 @@ pub async fn run() -> Result<(), String> {
     } else {
         None
     };
-    let relay_api = (recovery || dynamic.is_some() || reports.is_some() || policies.is_some())
-        .then(|| {
-            RelayApi::load(
-                kube.clone(),
-                dynamic.clone(),
-                reports.clone(),
-                policies.clone(),
-                recovery.then(|| registry.clone()),
-            )
-        })
-        .transpose()?;
+    let relay_api =
+        (recovery.is_some() || dynamic.is_some() || reports.is_some() || policies.is_some())
+            .then(|| {
+                RelayApi::load(
+                    kube.clone(),
+                    dynamic.clone(),
+                    reports.clone(),
+                    policies.clone(),
+                    recovery.map(|_| registry.clone()),
+                )
+            })
+            .transpose()?;
     let mut control = Control::new(registry, kube, checker, lifecycle);
     control.dynamic = dynamic;
     control.reports = reports;
