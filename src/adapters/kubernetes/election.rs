@@ -7,8 +7,8 @@ use tokio::{
     time::{sleep, timeout_at},
 };
 
-use super::{API, Kubernetes, Unavailable, set_url, token, version};
-use crate::domain::election::{Candidate, Deadline, LEASE_DURATION};
+use super::{API, Kubernetes, RequestError, Unavailable, set_url, token, version};
+use crate::domain::election::{Candidate, Deadline, LEASE_DURATION, REQUEST_TIMEOUT};
 
 const NAME: &str = "astro-router-control";
 const INTERVAL: Duration = Duration::from_secs(3);
@@ -182,8 +182,67 @@ impl Leadership {
 }
 
 impl Kubernetes {
+    async fn read_lease(&self, url: &str, token: &str) -> Result<Value, RequestError> {
+        let end = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+        let mut client = &self.client;
+        let read = async {
+            if let Some(fresh) = &self.lease_retry {
+                // Reserve time for two new Service connections even when a
+                // pooled connection to the failed API server hangs.
+                for _ in 0..2 {
+                    let attempt = Self::get_once(client, url, token);
+                    match tokio::time::timeout(Duration::from_millis(900), attempt).await {
+                        Err(_) | Ok(Err(RequestError::Transient)) => {
+                            client = fresh;
+                            sleep(Duration::from_millis(100)).await;
+                        }
+                        Ok(result) => return result,
+                    }
+                }
+            }
+            Self::get_once(client, url, token).await
+        };
+        let value = timeout_at(end, read)
+            .await
+            .map_err(|_| RequestError::Transient)??
+            .ok_or(RequestError::Invalid)?;
+        lease_uid(&value).map_err(|_| RequestError::Invalid)?;
+        Ok(value)
+    }
+
     async fn lease(&self, token: &str) -> Result<Value, Unavailable> {
-        self.get(lease_url(), token).await?.ok_or(Unavailable)
+        self.read_lease(&lease_url(), token)
+            .await
+            .map_err(|_| Unavailable)
+    }
+
+    async fn try_acquire(
+        &self,
+        url: &str,
+        token: &str,
+        identity: &str,
+        candidate: &mut Candidate,
+    ) -> Result<Option<(Holder, Value)>, Unavailable> {
+        let acquire = async {
+            let mut lease = self.read_lease(url, token).await?;
+            let Some(holder) = prepare(&mut lease, identity, candidate, Instant::now())
+                .map_err(|_| RequestError::Invalid)?
+            else {
+                return Ok(None);
+            };
+            // A lost response may hide a successful acquisition. Never replay
+            // the PUT. The next campaign tick starts with a fresh version.
+            self.put_once(url, &lease, token).await?;
+            let confirmed = self.read_lease(url, token).await?;
+            Ok(Some((holder, confirmed)))
+        };
+        match acquire.await {
+            Ok(result) => Ok(result),
+            Err(RequestError::Transient | RequestError::Conflict) if self.lease_retry.is_some() => {
+                Ok(None)
+            }
+            Err(_) => Err(Unavailable),
+        }
     }
 
     pub async fn campaign(
@@ -195,23 +254,23 @@ impl Kubernetes {
             return Err(Unavailable);
         }
         let mut candidate = Candidate::default();
+        let url = lease_url();
         loop {
             let started = Instant::now();
             let token = token().await?;
-            let mut lease = self.lease(&token).await?;
-            let Some(holder) = prepare(&mut lease, identity, &mut candidate, Instant::now())?
+            let Some((holder, confirmed)) = self
+                .try_acquire(&url, &token, identity, &mut candidate)
+                .await?
             else {
                 sleep(INTERVAL).await;
                 continue;
             };
-            // The original resourceVersion is carried through the acquire PUT.
-            self.put(lease_url(), &lease, &token).await?;
             let permit = Permit {
                 node,
                 holder,
                 deadline: watch::channel(Some(Deadline::new(started))).0,
             };
-            permit.check(&self.lease(&token).await?)?;
+            permit.check(&confirmed)?;
             let leadership = Leadership {
                 kube: self.clone(),
                 permit: permit.clone(),
@@ -263,6 +322,158 @@ impl Kubernetes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::Client;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        task::JoinHandle,
+    };
+
+    fn controller(retry: bool) -> Kubernetes {
+        let client = Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        Kubernetes {
+            client: client.clone(),
+            leadership: None,
+            provider: None,
+            lease_retry: retry.then_some(client),
+        }
+    }
+
+    async fn api(replies: Vec<(u16, Value)>) -> (String, JoinHandle<Vec<String>>) {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/lease", socket.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            for (code, body) in replies {
+                let (mut stream, _) = socket.accept().await.unwrap();
+                let mut buffer = [0; 4096];
+                let len = stream.read(&mut buffer).await.unwrap();
+                methods.push(
+                    String::from_utf8_lossy(&buffer[..len])
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .to_string(),
+                );
+                if code == 0 {
+                    continue;
+                }
+                let body = body.to_string();
+                let reply = format!(
+                    "HTTP/1.1 {code} Result\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+            methods
+        });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn stalled_connections_share_one_request_deadline() {
+        // TCP connects, but no connection ever receives a response.
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/lease", socket.local_addr().unwrap());
+        let result = tokio::time::timeout(
+            REQUEST_TIMEOUT + Duration::from_secs(1),
+            controller(true).read_lease(&url, "token"),
+        )
+        .await;
+        assert!(matches!(result, Ok(Err(RequestError::Transient))));
+    }
+
+    #[tokio::test]
+    async fn lost_acquisition_response_does_not_authorize_the_candidate_or_repeat_the_put() {
+        let mut committed = empty();
+        prepare(
+            &mut committed,
+            "me",
+            &mut Candidate::default(),
+            Instant::now(),
+        )
+        .unwrap();
+        committed["metadata"]["resourceVersion"] = json!("6");
+        let (url, calls) = api(vec![(200, empty()), (0, Value::Null), (200, committed)]).await;
+        let kube = controller(true);
+        let mut candidate = Candidate::default();
+        for _ in 0..2 {
+            assert!(
+                kube.try_acquire(&url, "token", "me", &mut candidate)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(calls.await.unwrap(), ["GET", "PUT", "GET"]);
+    }
+
+    #[tokio::test]
+    async fn only_protected_exercise_retries_transient_lease_reads() {
+        for (retry, status, success) in [
+            (true, 0, true),
+            (true, 503, true),
+            (false, 503, false),
+            (true, 403, false),
+            (true, 404, false),
+            (true, 200, false),
+        ] {
+            let (url, calls) = api(vec![(status, json!({})), (200, empty())]).await;
+            let result = controller(retry).read_lease(&url, "token").await;
+            assert_eq!(result.is_ok(), success);
+            if success {
+                assert_eq!(calls.await.unwrap(), ["GET", "GET"]);
+            } else {
+                calls.abort();
+            }
+        }
+        let (url, calls) = api(vec![(504, Value::Null); 3]).await;
+        assert!(controller(true).read_lease(&url, "token").await.is_err());
+        assert_eq!(calls.await.unwrap(), ["GET", "GET", "GET"]);
+    }
+
+    #[tokio::test]
+    async fn standby_rereads_after_a_conflict_and_preserves_only_unchanged_observations() {
+        let mut occupied = empty();
+        prepare(
+            &mut occupied,
+            "other",
+            &mut Candidate::default(),
+            Instant::now(),
+        )
+        .unwrap();
+        let mut candidate = Candidate::default();
+        assert!(!candidate.expired("uid-1", "5", Instant::now() - LEASE_DURATION));
+        let mut renewed = occupied.clone();
+        renewed["metadata"]["resourceVersion"] = json!("6");
+        let (url, calls) = api(vec![
+            (503, Value::Null),
+            (503, Value::Null),
+            (503, Value::Null),
+            (200, occupied),
+            (409, Value::Null),
+            (200, renewed),
+        ])
+        .await;
+        let kube = controller(true);
+        for _ in 0..3 {
+            assert!(
+                kube.try_acquire(&url, "token", "me", &mut candidate)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            calls.await.unwrap(),
+            ["GET", "GET", "GET", "GET", "PUT", "GET"]
+        );
+        assert!(!candidate.expired("uid-1", "6", Instant::now()));
+    }
 
     fn empty() -> Value {
         json!({"apiVersion":"coordination.k8s.io/v1","kind":"Lease",

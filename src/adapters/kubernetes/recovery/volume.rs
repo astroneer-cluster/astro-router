@@ -1,10 +1,11 @@
-use super::{API, GameInstance, Kubernetes, Server, Unavailable, Volume, Writer, set_url, version};
+use super::{
+    API, GameInstance, Kubernetes, RecoveryProfile, Server, Unavailable, Volume, Writer, set_url,
+    version,
+};
 use serde_json::{Value, json};
 use std::net::Ipv4Addr;
 
 const NAMESPACE: &str = "astro-servers";
-const CLASS: &str = "astro-worlds-lab";
-const DRIVER: &str = "lab.astro.invalid";
 
 pub(in crate::adapters::kubernetes) struct World {
     pub volume: Volume,
@@ -58,7 +59,17 @@ fn uid(resource: &Value, kind: &str, name: &str) -> Result<String, Unavailable> 
     Ok(value(&meta["uid"])?.to_owned())
 }
 
-fn saved_volume(id: &str, set: &Value, claim: &Value, pv: &Value) -> Result<Volume, Unavailable> {
+fn saved_volume(
+    profile: RecoveryProfile,
+    id: &str,
+    set: &Value,
+    claim: &Value,
+    pv: &Value,
+) -> Result<Volume, Unavailable> {
+    let (class, driver) = match profile {
+        RecoveryProfile::Lab => ("astro-worlds-lab", "lab.astro.invalid"),
+        RecoveryProfile::LonghornQemu => ("astro-worlds", "driver.longhorn.io"),
+    };
     let claim_name = format!("saved-{id}-0");
     let statefulset_uid = uid(set, "StatefulSet", id)?;
     let pvc_uid = uid(claim, "PersistentVolumeClaim", &claim_name)?;
@@ -71,19 +82,19 @@ fn saved_volume(id: &str, set: &Value, claim: &Value, pv: &Value) -> Result<Volu
     if spec["replicas"] != 1
         || templates.len() != 1
         || templates[0]["metadata"]["name"] != "saved"
-        || templates[0]["spec"]["storageClassName"] != CLASS
+        || templates[0]["spec"]["storageClassName"] != class
         || retention["whenDeleted"] != "Retain"
         || retention["whenScaled"] != "Retain"
         || [claim, pv].iter().any(|r| {
             r["status"]["phase"] != "Bound"
-                || r["spec"]["storageClassName"] != CLASS
+                || r["spec"]["storageClassName"] != class
                 || r["spec"]["accessModes"] != json!(["ReadWriteOnce"])
         })
         || pv["spec"]["persistentVolumeReclaimPolicy"] != "Retain"
         || reference["uid"] != pvc_uid
         || reference["name"] != claim_name
         || reference["namespace"] != NAMESPACE
-        || csi["driver"] != DRIVER
+        || csi["driver"] != driver
         || csi["readOnly"] == true
     {
         return Err(Unavailable);
@@ -92,7 +103,7 @@ fn saved_volume(id: &str, set: &Value, claim: &Value, pv: &Value) -> Result<Volu
         statefulset_uid,
         pvc_uid,
         pv_uid,
-        driver: DRIVER.into(),
+        driver: driver.into(),
         handle: value(&csi["volumeHandle"])?.into(),
     })
 }
@@ -190,6 +201,7 @@ impl Kubernetes {
             self.get::<Value>(format!("{API}/api/v1/nodes/{node}"), token)
         )?;
         let volume = saved_volume(
+            self.provider.as_ref().ok_or(Unavailable)?.profile,
             id,
             &set.ok_or(Unavailable)?,
             &claim,
@@ -203,6 +215,9 @@ impl Kubernetes {
 mod tests {
     use super::*;
     use crate::domain::registry::Registry;
+
+    const CLASS: &str = "astro-worlds-lab";
+    const DRIVER: &str = "lab.astro.invalid";
 
     fn objects() -> [Value; 5] {
         let set = json!({"apiVersion":"apps/v1","kind":"StatefulSet",
@@ -233,12 +248,35 @@ mod tests {
     }
 
     #[test]
+    fn longhorn_requires_a_matching_class_on_every_resource_and_a_specific_driver() {
+        let [mut set, mut claim, mut pv, _, _] = objects();
+        set["spec"]["volumeClaimTemplates"][0]["spec"]["storageClassName"] = json!("astro-worlds");
+        claim["spec"]["storageClassName"] = json!("astro-worlds");
+        pv["spec"]["storageClassName"] = json!("astro-worlds");
+        pv["spec"]["csi"]["driver"] = json!("driver.longhorn.io");
+        let inspect = |set: &Value, claim: &Value, pv: &Value| {
+            saved_volume(RecoveryProfile::LonghornQemu, "factory", set, claim, pv)
+        };
+        let volume = inspect(&set, &claim, &pv).unwrap();
+        assert_eq!(volume.driver, "driver.longhorn.io");
+        assert!(saved_volume(RecoveryProfile::Lab, "factory", &set, &claim, &pv).is_err());
+        let [lab_set, lab_claim, lab_pv, _, _] = objects();
+        assert!(inspect(&lab_set, &claim, &pv).is_err());
+        assert!(inspect(&set, &lab_claim, &pv).is_err());
+        assert!(inspect(&set, &claim, &lab_pv).is_err());
+        for driver in [DRIVER, "other"] {
+            pv["spec"]["csi"]["driver"] = json!(driver);
+            assert!(inspect(&set, &claim, &pv).is_err());
+        }
+    }
+
+    #[test]
     fn validates_the_registered_volume_and_scheduled_or_running_game() {
         let registry =
             Registry::parse(include_str!("../../../../tests/fixtures/registry.json")).unwrap();
         let server = registry.get("factory").unwrap();
         let inspect = |[set, claim, pv, pod, node]: [Value; 5]| {
-            let volume = saved_volume("factory", &set, &claim, &pv)?;
+            let volume = saved_volume(RecoveryProfile::Lab, "factory", &set, &claim, &pv)?;
             world(server, volume, &pod, &node)
         };
         let running = inspect(objects()).unwrap();

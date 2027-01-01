@@ -14,6 +14,27 @@ use crate::{
 
 const MAX_STATUS_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryProfile {
+    Lab,
+    LonghornQemu,
+}
+
+impl RecoveryProfile {
+    fn configured() -> Result<Option<Self>, String> {
+        let enabled = control::enabled("ROUTER_RECOVERY_ENABLED")?;
+        let profile = env::var("ROUTER_RECOVERY_PROFILE");
+        match profile.as_deref() {
+            Err(env::VarError::NotPresent) => Ok(enabled.then_some(Self::Lab)),
+            Ok("lab") if enabled => Ok(Some(Self::Lab)),
+            Ok("longhorn-qemu") if enabled => Ok(Some(Self::LonghornQemu)),
+            _ => Err(
+                "ROUTER_RECOVERY_PROFILE requires recovery enabled and lab or longhorn-qemu".into(),
+            ),
+        }
+    }
+}
+
 fn registered_servers() -> Result<Registry, String> {
     let registry = credential("ROUTER_REGISTRY_FILE")?;
     Registry::parse(std::str::from_utf8(&registry).map_err(|_| "invalid registry encoding")?)

@@ -2,7 +2,7 @@ mod volume;
 
 use super::{API, Kubernetes, Server, Unavailable, set_url, token, version};
 use crate::{
-    adapters::credential,
+    adapters::{RecoveryProfile, credential},
     application::lifecycle::{Platform, now},
     domain::{
         GameInstance,
@@ -22,6 +22,25 @@ use volume::World;
 pub(super) struct Provider {
     client: Client,
     origin: Url,
+    profile: RecoveryProfile,
+}
+
+fn can_propose(profile: RecoveryProfile, history: &History, snapshot: &Snapshot, at: i64) -> bool {
+    match profile {
+        RecoveryProfile::Lab => {
+            snapshot.accepted(history, at) && snapshot.grant() == history.admitted.as_ref()
+        }
+        // The external VM fence withdraws the first mount before the
+        // scheduled standby can be authorized. This permits a CAS request
+        // only. Readiness and forwarding still require a verified mount.
+        RecoveryProfile::LonghornQemu => {
+            snapshot.fresh(&history.policy, at)
+                && history.attempt.previous_generation == 1
+                && history.admitted.is_none()
+                && snapshot.evidence.is_none()
+                && snapshot.mount.is_none()
+        }
+    }
 }
 
 impl Provider {
@@ -76,7 +95,11 @@ impl Provider {
 }
 
 impl Kubernetes {
-    pub fn configure_provider(&mut self, registry: &Registry) -> Result<(), String> {
+    pub fn configure_provider(
+        &mut self,
+        registry: &Registry,
+        profile: RecoveryProfile,
+    ) -> Result<(), String> {
         let authority = env::var("ROUTER_RECOVERY_AUTHORITY")
             .map_err(|_| "missing ROUTER_RECOVERY_AUTHORITY")?;
         if registry
@@ -115,7 +138,21 @@ impl Kubernetes {
             .retry(reqwest::retry::never())
             .build()
             .map_err(|_| "invalid recovery client")?;
-        self.provider = Some(Provider { client, origin });
+        if profile == RecoveryProfile::LonghornQemu {
+            // Reconnect through the Kubernetes Service instead of retrying
+            // another pooled connection to the failed API server.
+            self.lease_retry = Some(
+                Self::api_client()?
+                    .pool_max_idle_per_host(0)
+                    .build()
+                    .map_err(|_| "invalid Lease retry client")?,
+            );
+        }
+        self.provider = Some(Provider {
+            client,
+            origin,
+            profile,
+        });
         Ok(())
     }
 
@@ -149,10 +186,10 @@ impl Kubernetes {
             state.recovery = Some(History::enroll(server, mount).ok_or(Unavailable)?);
             return Ok(());
         };
-        if !snapshot.accepted(history, now()) || world.volume != history.attempt.volume {
+        if world.volume != history.attempt.volume {
             return Err(Unavailable);
         }
-        if snapshot.grant() != history.admitted.as_ref() {
+        if snapshot.grant() != history.admitted.as_ref() && snapshot.accepted(history, now()) {
             // A prior leader may have lost a successful PUT response. Record
             // even an unmounted target before considering another generation.
             history.admitted = snapshot.grant().cloned();
@@ -163,11 +200,11 @@ impl Kubernetes {
         }
         // Only authorize a scheduled Pod before the game has started. A
         // running unapproved replacement indicates an interlock failure.
-        if world.game.is_some() {
+        let provider = self.provider.as_ref().ok_or(Unavailable)?;
+        if world.game.is_some() || !can_propose(provider.profile, history, &snapshot, now()) {
             return Err(Unavailable);
         }
-        let token = token().await?;
-        let confirmed = self.world(server, &token).await?;
+        let (fresh, confirmed) = self.current(server).await?;
         let (latest, _) = self.load(server).await?;
         if latest.intent != state.intent
             || latest.active() != state.active()
@@ -177,20 +214,17 @@ impl Kubernetes {
             return Err(Unavailable);
         }
         let history = latest.recovery.as_ref().ok_or(Unavailable)?;
-        self.check_leader(&token).await?;
+        self.check_leader(&token().await?).await?;
         if confirmed.game.is_some()
             || confirmed.writer != world.writer
             || confirmed.volume != world.volume
-            || !snapshot.accepted(history, now())
+            || fresh.observed_at < snapshot.observed_at
+            || !can_propose(provider.profile, history, &fresh, now())
             || !latest.permits_recovery(now())
         {
             return Err(Unavailable);
         }
-        self.provider
-            .as_ref()
-            .ok_or(Unavailable)?
-            .exclude(server, history, &confirmed.writer)
-            .await
+        provider.exclude(server, history, &confirmed.writer).await
     }
 
     pub(super) async fn current_mount(
@@ -235,5 +269,59 @@ impl Kubernetes {
             generation: history.generation(),
             ttl_ms: ROUTE_TTL_MS.min(remaining as u64 * 1000),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn quarantined_first_writer_can_only_trigger_a_longhorn_proposal() {
+        let mut history: History = serde_json::from_value(json!({
+            "policy":{"authority":"fence","max_age_seconds":15},
+            "attempt":{
+                "id":"aaaabbbb-1111-4444-bbbb-888888888888","server_id":"factory",
+                "previous":{"node_name":"first","node_uid":"a","pod_uid":"old"},
+                "volume":{"statefulset_uid":"set","pvc_uid":"claim","pv_uid":"pv",
+                    "driver":"driver.longhorn.io","handle":"world"},
+                "previous_generation":1
+            }
+        }))
+        .unwrap();
+        assert!(history.valid_for("factory"));
+        let empty: Snapshot = serde_json::from_value(json!({
+            "observed_at":100,"evidence":null,"mount":null
+        }))
+        .unwrap();
+        let profile = RecoveryProfile::LonghornQemu;
+        assert!(can_propose(profile, &history, &empty, 100));
+        assert!(!empty.accepted(&history, 100));
+        assert!(!can_propose(RecoveryProfile::Lab, &history, &empty, 100));
+        assert!(!can_propose(profile, &history, &empty, 116));
+        assert!(!can_propose(profile, &history, &empty, 99));
+        let initial: Snapshot = serde_json::from_value(json!({
+            "observed_at":100,"evidence":null,
+            "mount":{"generation":1,"volume":history.attempt.volume,
+                     "writer":history.attempt.previous}
+        }))
+        .unwrap();
+        assert!(initial.accepted(&history, 100));
+        assert!(!can_propose(profile, &history, &initial, 100));
+        let target = Writer {
+            node_name: "second".into(),
+            node_uid: "b".into(),
+            pod_uid: "new".into(),
+        };
+        assert!(history.replacement(&target));
+        assert!(!history.replacement(&history.attempt.previous));
+        history.admitted = Some(
+            serde_json::from_value(json!({
+                "generation":2,"target":target,"effective_at":100
+            }))
+            .unwrap(),
+        );
+        assert!(!can_propose(profile, &history, &empty, 100));
     }
 }

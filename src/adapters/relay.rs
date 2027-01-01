@@ -80,7 +80,7 @@ pub async fn run() -> Result<(), String> {
     let acl = super::control::enabled("ROUTER_STATIC_IP_ACL_ENABLED")?;
     registry.check_acl(acl)?;
     let dynamic = super::control::enabled("ROUTER_DYNAMIC_ROUTES_ENABLED")?;
-    if super::control::enabled("ROUTER_RECOVERY_ENABLED")? {
+    if super::RecoveryProfile::configured()?.is_some() {
         registry.check_recovery(dynamic)?;
         return recovery::run(&registry, bind_endpoint).await;
     }
