@@ -30,6 +30,7 @@ pub(super) struct RelayApi {
     dynamic: Option<Arc<Dynamic>>,
     reports: Option<super::SharedReports>,
     policies: Option<super::acl::Policies>,
+    recovery: Option<Registry>,
     address: SocketAddr,
     tls: TlsAcceptor,
 }
@@ -60,6 +61,7 @@ impl RelayApi {
         dynamic: Option<Arc<Dynamic>>,
         reports: Option<super::SharedReports>,
         policies: Option<super::acl::Policies>,
+        recovery: Option<Registry>,
     ) -> Result<Self, String> {
         let address = env::var("ROUTER_RELAY_CONTROL_LISTEN")
             .map_err(|_| "missing ROUTER_RELAY_CONTROL_LISTEN")?
@@ -75,6 +77,7 @@ impl RelayApi {
             dynamic,
             reports,
             policies,
+            recovery,
             address,
             tls,
         })
@@ -129,6 +132,26 @@ impl RelayApi {
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         {
             return Err(StatusCode::FORBIDDEN);
+        }
+        if let Some(id) = request
+            .uri()
+            .path()
+            .strip_prefix("/internal/relay/recovery/")
+        {
+            let server = self
+                .recovery
+                .as_ref()
+                .and_then(|r| r.get(id))
+                .ok_or(StatusCode::NOT_FOUND)?;
+            if request.method() != Method::GET {
+                return Err(StatusCode::METHOD_NOT_ALLOWED);
+            }
+            let route = self
+                .kube
+                .recovery_route(server)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            return Ok(Json(route).into_response());
         }
         if request.uri().path() == "/internal/relay/stats" {
             let reports = self.reports.as_ref().ok_or(StatusCode::NOT_FOUND)?;

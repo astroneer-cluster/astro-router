@@ -4,6 +4,7 @@ mod acl;
 mod election;
 mod lifecycle;
 pub mod provisioning;
+mod recovery;
 pub mod routes;
 
 use reqwest::{Certificate, Client, StatusCode, redirect};
@@ -23,6 +24,7 @@ const MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
 pub struct Kubernetes {
     client: Client,
     leadership: Option<election::Permit>,
+    provider: Option<recovery::Provider>,
 }
 
 impl Kubernetes {
@@ -45,6 +47,7 @@ impl Kubernetes {
         Ok(Self {
             client,
             leadership: None,
+            provider: None,
         })
     }
 

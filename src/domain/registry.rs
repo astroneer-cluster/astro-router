@@ -123,6 +123,19 @@ impl Registry {
         }
         Ok(())
     }
+
+    pub fn check_recovery(&self, dynamic: bool) -> Result<(), &'static str> {
+        if dynamic
+            || self.0.is_empty()
+            || self.0.len() > super::delivery::MAX_LISTENERS
+            || self
+                .servers()
+                .any(|s| s.recovery.is_none() || s.ip_acl_path.is_some())
+        {
+            return Err("recovery requires an isolated registry of protected static servers");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

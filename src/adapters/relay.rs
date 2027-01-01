@@ -23,6 +23,7 @@ use crate::domain::{
 
 mod acl;
 mod dynamic;
+mod recovery;
 mod stats;
 const MAX_DATAGRAM: usize = 65_507;
 const RETRY_BYTES: usize = 128 * 1024;
@@ -79,6 +80,10 @@ pub async fn run() -> Result<(), String> {
     let acl = super::control::enabled("ROUTER_STATIC_IP_ACL_ENABLED")?;
     registry.check_acl(acl)?;
     let dynamic = super::control::enabled("ROUTER_DYNAMIC_ROUTES_ENABLED")?;
+    if super::control::enabled("ROUTER_RECOVERY_ENABLED")? {
+        registry.check_recovery(dynamic)?;
+        return recovery::run(&registry, bind_endpoint).await;
+    }
     if acl && (dynamic || bind_endpoint) {
         return Err("static IP ACL requires static listener mode".into());
     }

@@ -4,19 +4,15 @@ use tokio::sync::Mutex;
 
 use super::{Health, ServerStatus, Unavailable, Workload, Workloads, read_status};
 use crate::domain::{
+    GameInstance,
     lifecycle::{
         Action, Actual, Intent, Operation, Reject, State,
-        recovery::{Evidence, History, Mount},
+        recovery::{History, Snapshot},
     },
     registry::Server,
 };
 
 mod recovery;
-
-pub struct Snapshot {
-    pub evidence: Evidence,
-    pub mount: Option<Mount>,
-}
 
 pub trait Platform: Workloads {
     type Version: Send;
@@ -36,12 +32,20 @@ pub trait Platform: Workloads {
         action: Action,
     ) -> impl Future<Output = Result<(), Unavailable>> + Send;
 
-    // The Kubernetes deployment has no authenticated provider yet (#42).
-    // Never infer a grant from the Lease, a Pod or a VolumeAttachment.
+    // Only reconciliation may checkpoint a first writer or request exclusion.
+    fn prepare_recovery(
+        &self,
+        _server: &Server,
+        _state: &mut State,
+    ) -> impl Future<Output = Result<(), Unavailable>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     fn recovery(
         &self,
         _server: &Server,
         _history: &History,
+        _probed: Option<&GameInstance>,
     ) -> impl Future<Output = Result<Snapshot, Unavailable>> + Send {
         std::future::ready(Err(Unavailable))
     }
@@ -143,10 +147,19 @@ impl Lifecycle {
         } else if let Some(action) = state.target(server.policy) {
             let actual = if action == Action::Start && server.recovery.is_some() {
                 // A hold must respect the deadline without spending scale attempts.
-                recovery::observe(platform, server, checker, &mut state)
-                    .await
-                    .map(actual)
-                    .unwrap_or(Actual::Unready)
+                let prepared = {
+                    let _guard = self.0.lock().await;
+                    state.permits_recovery(now())
+                        && platform.prepare_recovery(server, &mut state).await.is_ok()
+                };
+                if prepared && initial.recovery == state.recovery {
+                    recovery::observe(platform, server, checker, &mut state)
+                        .await
+                        .map(actual)
+                        .unwrap_or(Actual::Unready)
+                } else {
+                    Actual::Unready
+                }
             } else {
                 observe(platform, server, checker, action)
                     .await

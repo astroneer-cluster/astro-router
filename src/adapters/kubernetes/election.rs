@@ -109,7 +109,7 @@ fn pinned(set: &Value, node: &str) -> bool {
 
 #[derive(Clone)]
 pub(super) struct Permit {
-    node: String,
+    node: Option<String>,
     holder: Holder,
     deadline: watch::Sender<Option<Deadline>>,
 }
@@ -189,8 +189,11 @@ impl Kubernetes {
     pub async fn campaign(
         &mut self,
         identity: &str,
-        node: String,
+        node: Option<String>,
     ) -> Result<Leadership, Unavailable> {
+        if node.is_none() != self.provider.is_some() {
+            return Err(Unavailable);
+        }
         let mut candidate = Candidate::default();
         loop {
             let started = Instant::now();
@@ -236,9 +239,16 @@ impl Kubernetes {
             }
         };
         version(set, "astro-servers", id)?;
-        if !pinned(set, &permit.node) {
-            return Err(Unavailable);
+        match &permit.node {
+            Some(node) if pinned(set, node) => {}
+            None if self.provider.is_some() => {}
+            _ => return Err(Unavailable),
         }
+        self.check_leader(token).await
+    }
+
+    pub(super) async fn check_leader(&self, token: &str) -> Result<(), Unavailable> {
+        let permit = self.leadership.as_ref().ok_or(Unavailable)?;
         // No cached authorization across lifecycle writes, even within one reconcile.
         match self.lease(token).await {
             Ok(lease) => permit.check(&lease),
@@ -303,7 +313,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let permit = Permit {
-            node: "single".to_owned(),
+            node: Some("single".to_owned()),
             holder,
             deadline: watch::channel(Some(Deadline::new(now))).0,
         };
