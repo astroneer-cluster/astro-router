@@ -63,6 +63,22 @@ fn candidate(pod: &str, node: Option<&str>) -> Result<String, &'static str> {
 }
 
 pub async fn run() -> Result<(), String> {
+    let profile = super::RecoveryProfile::configured()?;
+    while let Term::Lost = run_term(profile).await? {
+        // The old permit, listeners, connections and reconcilers are
+        // dropped before a new candidate can observe the Lease.
+        eprintln!("astro-router: controller leadership lost, returning to standby");
+        tokio::task::yield_now().await;
+    }
+    Ok(())
+}
+
+enum Term {
+    Stopped,
+    Lost,
+}
+
+async fn run_term(recovery: Option<super::RecoveryProfile>) -> Result<Term, String> {
     let address: SocketAddr = env::var("ROUTER_CONTROL_LISTEN")
         .map_err(|_| "ROUTER_CONTROL_LISTEN is required")?
         .parse()
@@ -90,7 +106,6 @@ pub async fn run() -> Result<(), String> {
     let checker = CheckerClient::from_env()?;
     let mut kube = Kubernetes::in_cluster()?;
     let election = enabled("ROUTER_LEADER_ELECTION")?;
-    let recovery = super::RecoveryProfile::configured()?;
     if let Some(profile) = recovery {
         registry.check_recovery(enabled("ROUTER_DYNAMIC_ROUTES_ENABLED")?)?;
         if !election {
@@ -168,16 +183,29 @@ pub async fn run() -> Result<(), String> {
             api.await
         }
     };
-    let result = if let Some(leader) = leadership {
-        tokio::select! {
-            biased;
-            lost = leader.monitor() => return lost,
-            result = serving => result,
-        }
+    if let Some(leader) = leadership {
+        supervise(leader.monitor(), serving, recovery).await
     } else {
-        serving.await
-    };
-    result.map_err(|e| format!("control listener failed ({e})"))
+        serving
+            .await
+            .map(|_| Term::Stopped)
+            .map_err(|e| format!("control listener failed ({e})"))
+    }
+}
+
+async fn supervise(
+    monitor: impl Future<Output = Result<(), String>>,
+    serving: impl Future<Output = std::io::Result<()>>,
+    profile: Option<super::RecoveryProfile>,
+) -> Result<Term, String> {
+    tokio::select! {
+        biased;
+        lost = monitor => match profile {
+            Some(super::RecoveryProfile::LonghornQemu) => Ok(Term::Lost),
+            _ => lost.map(|_| Term::Stopped),
+        },
+        result = serving => result.map(|_| Term::Stopped).map_err(|e| format!("control listener failed ({e})")),
+    }
 }
 
 fn acceptor(cert: &[u8], key: &[u8], ca: &[u8]) -> Result<TlsAcceptor, &'static str> {

@@ -189,6 +189,24 @@ impl State {
                 .is_none_or(|record| !record.operation.state.active() || record.deadline > now)
     }
 
+    /// Only an idle background tick may use this identity to skip work.
+    /// It gives no permission to start, report readiness or route traffic.
+    pub fn idle_writer_uid(&self) -> Option<&str> {
+        if !matches!(self.intent, Intent::Automatic | Intent::Running)
+            || self.active().is_some()
+            || self.attempts != 0
+            || self.retry_at != 0
+        {
+            return None;
+        }
+        let history = self.recovery.as_ref()?;
+        let writer = history
+            .admitted
+            .as_ref()
+            .map_or(&history.attempt.previous, |g| &g.target);
+        Some(&writer.pod_uid)
+    }
+
     pub fn submit(
         &mut self,
         actor: &str,

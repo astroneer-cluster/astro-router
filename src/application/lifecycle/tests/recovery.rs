@@ -150,6 +150,7 @@ fn exclusion_must_identify_the_attempt_writer_volume_and_fresh_generation() {
 
 struct Replica {
     state: Lock<State>,
+    live_uid: Lock<Option<String>>,
     proof: Lock<Option<Value>>,
     mount: Lock<Option<Value>>,
     starts: AtomicUsize,
@@ -159,6 +160,7 @@ impl Replica {
     fn new() -> Self {
         Self {
             state: Lock::new(writer_state()),
+            live_uid: Lock::new(None),
             proof: Lock::new(Some(proof())),
             mount: Lock::new(None),
             starts: AtomicUsize::new(0),
@@ -171,6 +173,64 @@ impl Replica {
             "writer":proof()["grant"]["target"],
             "generation":7
         }));
+    }
+}
+
+#[test]
+fn only_the_current_writer_without_pending_work_can_skip_an_idle_tick() {
+    let mut state = writer_state();
+    assert_eq!(state.idle_writer_uid(), Some("pod-a"));
+    state.recovery.as_mut().unwrap().admitted =
+        Some(serde_json::from_value(proof()["grant"].clone()).unwrap());
+    assert_eq!(state.idle_writer_uid(), Some("pod"));
+    state.submit("actor", "key", Action::Start, now()).unwrap();
+    assert_eq!(state.idle_writer_uid(), None);
+    state.advance(
+        Action::Start,
+        crate::domain::lifecycle::Actual::Unready,
+        now() + 901,
+    );
+    assert_eq!(state.idle_writer_uid(), None);
+    for intent in [Intent::Stopped, Intent::Maintenance] {
+        let mut state = writer_state();
+        state.intent = intent;
+        assert_eq!(state.idle_writer_uid(), None);
+    }
+}
+
+#[tokio::test]
+async fn standby_replays_stop_and_interrupts_maintenance_without_starting_a_replacement() {
+    let registry = Registry::parse(PROTECTED).unwrap();
+    let server = registry.get("factory").unwrap();
+    for (action, expected) in [
+        (Action::Stop, Phase::Succeeded),
+        (Action::Start, Phase::Interrupted),
+    ] {
+        let platform = Replica::new();
+        let operation = Lifecycle::default()
+            .submit(&platform, server, "actor", "request", action)
+            .await
+            .unwrap();
+        if action == Action::Start {
+            platform.state.lock().unwrap().intent = Intent::Maintenance;
+        }
+        let standby = Lifecycle::default();
+        standby
+            .reconcile(&platform, server, &Checker(true))
+            .await
+            .unwrap();
+        let replay = standby
+            .submit(&platform, server, "actor", "request", action)
+            .await
+            .unwrap();
+        assert_eq!(operation.operation_id, replay.operation_id);
+        assert_eq!(replay.state, expected);
+        assert_eq!(platform.starts.load(Ordering::Relaxed), 0);
+        assert!(
+            Lifecycle::status(&platform, server, &Checker(true))
+                .await
+                .is_err()
+        );
     }
 }
 
@@ -188,6 +248,9 @@ impl Workloads for Replica {
 
 impl Platform for Replica {
     type Version = State;
+    async fn unchanged_writer(&self, _: &Server, uid: &str) -> Result<bool, Unavailable> {
+        Ok(self.live_uid.lock().unwrap().as_deref() == Some(uid))
+    }
     async fn load(&self, _: &Server) -> Result<(State, State), Unavailable> {
         let state = self.state.lock().unwrap().clone();
         Ok((state.clone(), state))
@@ -224,6 +287,75 @@ impl Platform for Replica {
         self.attach();
         Err(Unavailable) // The response was lost after the attachment.
     }
+}
+
+#[tokio::test]
+async fn idle_tick_skips_only_the_recorded_pod_and_cannot_authorize_status_or_a_start() {
+    let registry = Registry::parse(PROTECTED).unwrap();
+    let server = registry.get("factory").unwrap();
+    let platform = Replica::new();
+    let worker = Lifecycle::default();
+    platform.attach();
+    *platform.live_uid.lock().unwrap() = Some("pod-a".into());
+    worker
+        .reconcile(&platform, server, &Checker(true))
+        .await
+        .unwrap();
+    assert!(
+        platform
+            .state
+            .lock()
+            .unwrap()
+            .recovery
+            .as_ref()
+            .unwrap()
+            .admitted
+            .is_none()
+    );
+    assert!(
+        Lifecycle::status(&platform, server, &Checker(true))
+            .await
+            .is_err()
+    );
+
+    *platform.live_uid.lock().unwrap() = Some("pod".into());
+    worker
+        .reconcile(&platform, server, &Checker(true))
+        .await
+        .unwrap();
+    assert!(
+        platform
+            .state
+            .lock()
+            .unwrap()
+            .recovery
+            .as_ref()
+            .unwrap()
+            .admitted
+            .is_some()
+    );
+    let op = worker
+        .submit(&platform, server, "actor", "key", Action::Start)
+        .await
+        .unwrap();
+    worker
+        .reconcile(&platform, server, &Checker(false))
+        .await
+        .unwrap();
+    assert!(platform.state.lock().unwrap().active().is_some());
+    worker
+        .reconcile(&platform, server, &Checker(true))
+        .await
+        .unwrap();
+    assert_eq!(
+        worker
+            .lookup(&platform, server, "actor", &op.operation_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        Phase::Succeeded
+    );
 }
 
 #[tokio::test]

@@ -32,6 +32,14 @@ pub trait Platform: Workloads {
         action: Action,
     ) -> impl Future<Output = Result<(), Unavailable>> + Send;
 
+    fn unchanged_writer(
+        &self,
+        _server: &Server,
+        _uid: &str,
+    ) -> impl Future<Output = Result<bool, Unavailable>> + Send {
+        std::future::ready(Ok(false))
+    }
+
     // Only reconciliation may checkpoint a first writer or request exclusion.
     fn prepare_recovery(
         &self,
@@ -146,6 +154,12 @@ impl Lifecycle {
             state.interrupt(now());
         } else if let Some(action) = state.target(server.policy) {
             let actual = if action == Action::Start && server.recovery.is_some() {
+                if state == initial
+                    && let Some(uid) = state.idle_writer_uid()
+                    && platform.unchanged_writer(server, uid).await?
+                {
+                    return Ok(());
+                }
                 // A hold must respect the deadline without spending scale attempts.
                 let prepared = {
                     let _guard = self.0.lock().await;

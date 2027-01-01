@@ -6,6 +6,41 @@ use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use reqwest::{Certificate, Client, Identity};
 
 #[tokio::test]
+async fn a_lost_term_releases_the_listener_before_longhorn_re_election() {
+    use crate::adapters::RecoveryProfile;
+    for profile in [
+        None,
+        Some(RecoveryProfile::Lab),
+        Some(RecoveryProfile::LonghornQemu),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = async move { listener.accept().await.map(|_| ()) };
+        let lost = async {
+            tokio::task::yield_now().await;
+            Err("lost".to_string())
+        };
+        let result = supervise(lost, serving, profile).await;
+        if profile == Some(RecoveryProfile::LonghornQemu) {
+            assert!(matches!(result, Ok(Term::Lost)));
+        } else {
+            assert!(result.is_err());
+        }
+        TcpListener::bind(addr).await.unwrap();
+    }
+    let failed = async { Err(std::io::Error::other("broken service")) };
+    assert!(
+        supervise(
+            std::future::pending(),
+            failed,
+            Some(RecoveryProfile::LonghornQemu)
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
 async fn acl_delegation_is_checked_even_for_legacy_listeners_with_lifecycle_disabled() {
     use axum::body::{Body, to_bytes};
     let app = Control::new(
