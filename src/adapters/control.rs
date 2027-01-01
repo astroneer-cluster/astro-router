@@ -46,16 +46,17 @@ pub(super) fn enabled(name: &str) -> Result<bool, String> {
     }
 }
 
-fn candidate(pod: &str, node: &str) -> Result<String, &'static str> {
+fn candidate(pod: &str, node: Option<&str>) -> Result<String, &'static str> {
     if uuid::Uuid::parse_str(pod).is_err() {
         return Err("ROUTER_POD_UID must be the controller Pod UID");
     }
-    if node.is_empty()
-        || node.len() > 63
-        || !node
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_'))
-    {
+    if node.is_some_and(|node| {
+        node.is_empty()
+            || node.len() > 63
+            || !node
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'_'))
+    }) {
         return Err("invalid ROUTER_SINGLE_NODE_HOSTNAME");
     }
     Ok(format!("{pod}-{}", uuid::Uuid::new_v4()))
@@ -88,14 +89,29 @@ pub async fn run() -> Result<(), String> {
     }
     let checker = CheckerClient::from_env()?;
     let mut kube = Kubernetes::in_cluster()?;
-    let leadership = if enabled("ROUTER_LEADER_ELECTION")? {
+    let election = enabled("ROUTER_LEADER_ELECTION")?;
+    let recovery = enabled("ROUTER_RECOVERY_ENABLED")?;
+    if recovery {
+        registry.check_recovery(enabled("ROUTER_DYNAMIC_ROUTES_ENABLED")?)?;
+        if !election {
+            return Err("protected recovery requires leader election".into());
+        }
+        kube.configure_provider(&registry)?;
+    }
+    let leadership = if election {
         if !lifecycle {
             return Err("leader election requires lifecycle control".into());
         }
         let pod = env::var("ROUTER_POD_UID").map_err(|_| "ROUTER_POD_UID is required")?;
-        let node = env::var("ROUTER_SINGLE_NODE_HOSTNAME")
-            .map_err(|_| "ROUTER_SINGLE_NODE_HOSTNAME is required")?;
-        let identity = candidate(&pod, &node)?;
+        let node = if recovery {
+            None
+        } else {
+            Some(
+                env::var("ROUTER_SINGLE_NODE_HOSTNAME")
+                    .map_err(|_| "ROUTER_SINGLE_NODE_HOSTNAME is required")?,
+            )
+        };
+        let identity = candidate(&pod, node.as_deref())?;
         Some(
             kube.campaign(&identity, node)
                 .await
@@ -122,13 +138,14 @@ pub async fn run() -> Result<(), String> {
     } else {
         None
     };
-    let relay_api = (dynamic.is_some() || reports.is_some() || policies.is_some())
+    let relay_api = (recovery || dynamic.is_some() || reports.is_some() || policies.is_some())
         .then(|| {
             RelayApi::load(
                 kube.clone(),
                 dynamic.clone(),
                 reports.clone(),
                 policies.clone(),
+                recovery.then(|| registry.clone()),
             )
         })
         .transpose()?;

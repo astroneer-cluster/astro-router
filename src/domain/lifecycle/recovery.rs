@@ -1,24 +1,28 @@
 use serde::{Deserialize, Serialize};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use uuid::Uuid;
 
-use crate::domain::{GameInstance, registry::RecoveryPolicy};
+use crate::domain::{
+    GameInstance,
+    registry::{RecoveryPolicy, Server},
+};
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Volume {
-    statefulset_uid: String,
-    pvc_uid: String,
-    pv_uid: String,
-    driver: String,
-    handle: String,
+    pub statefulset_uid: String,
+    pub pvc_uid: String,
+    pub pv_uid: String,
+    pub driver: String,
+    pub handle: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Writer {
-    node_name: String,
-    node_uid: String,
-    pod_uid: String,
+    pub node_name: String,
+    pub node_uid: String,
+    pub pod_uid: String,
 }
 
 impl Writer {
@@ -41,16 +45,16 @@ impl Writer {
 pub struct Attempt {
     id: String,
     server_id: String,
-    volume: Volume,
-    previous: Writer,
-    previous_generation: u64,
+    pub volume: Volume,
+    pub previous: Writer,
+    pub previous_generation: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
-    generation: u64,
-    target: Writer,
+    pub generation: u64,
+    pub target: Writer,
     effective_at: i64,
 }
 
@@ -83,12 +87,134 @@ pub struct Evidence {
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Mount {
-    volume: Volume,
-    writer: Writer,
-    generation: u64,
+    pub volume: Volume,
+    pub writer: Writer,
+    pub generation: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub observed_at: i64,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub evidence: Option<Evidence>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub mount: Option<Mount>,
+}
+
+pub const ROUTE_TTL_MS: u64 = 2000;
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub server_id: String,
+    pub authority: String,
+    pub endpoint: SocketAddrV4,
+    pub listener_port: u16,
+    pub game_service_port: u16,
+    pub pod_uid: String,
+    pub ip: Ipv4Addr,
+    pub generation: u64,
+    pub ttl_ms: u64,
+}
+
+impl Route {
+    pub fn follows(&self, old: &Self) -> bool {
+        (self.generation > old.generation && self.pod_uid != old.pod_uid)
+            || (self.generation == old.generation
+                && self.pod_uid == old.pod_uid
+                && self.ip == old.ip)
+    }
+
+    pub fn matches(&self, server: &Server) -> bool {
+        server
+            .recovery
+            .as_ref()
+            .is_some_and(|p| p.authority == self.authority)
+            && self.server_id == server.server_id
+            && self.endpoint == server.endpoint
+            && self.listener_port == server.listener_port
+            && self.game_service_port == server.game_service_port
+            && !self.pod_uid.trim().is_empty()
+            && self.ip.is_private()
+            && self.generation > 0
+            && (1..=ROUTE_TTL_MS).contains(&self.ttl_ms)
+    }
+}
+
+impl Snapshot {
+    pub fn fresh(&self, policy: &RecoveryPolicy, now: i64) -> bool {
+        self.observed_at > 0
+            && self.observed_at <= now
+            && now - self.observed_at <= i64::from(policy.max_age_seconds)
+    }
+
+    pub fn accepted(&self, history: &History, now: i64) -> bool {
+        if !self.fresh(&history.policy, now) {
+            return false;
+        }
+        match &self.evidence {
+            Some(evidence) => {
+                evidence.observed_at == self.observed_at
+                    && history.accepts(evidence, now)
+                    && self.mount.as_ref().is_none_or(|mount| {
+                        mount.volume == evidence.attempt.volume
+                            && mount.writer == evidence.grant.target
+                            && mount.generation == evidence.grant.generation
+                    })
+            }
+            None => {
+                history.admitted.is_none()
+                    && self.mount.as_ref().is_some_and(|m| history.initial(m))
+            }
+        }
+    }
+
+    pub fn grant(&self) -> Option<&Grant> {
+        self.evidence.as_ref().map(|e| &e.grant)
+    }
 }
 
 impl History {
+    pub fn enroll(server: &Server, mount: Mount) -> Option<Self> {
+        if mount.generation != 1 {
+            return None;
+        }
+        let history = Self {
+            policy: server.recovery.clone()?,
+            attempt: Attempt {
+                id: Uuid::new_v4().to_string(),
+                server_id: server.server_id.clone(),
+                volume: mount.volume,
+                previous: mount.writer,
+                previous_generation: mount.generation,
+            },
+            admitted: None,
+        };
+        history.valid_for(&server.server_id).then_some(history)
+    }
+
+    fn initial(&self, mount: &Mount) -> bool {
+        mount.generation == 1
+            && self.attempt.previous_generation == mount.generation
+            && self.attempt.volume == mount.volume
+            && self.attempt.previous == mount.writer
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.admitted
+            .as_ref()
+            .map_or(self.attempt.previous_generation, |g| g.generation)
+    }
+
+    pub fn replacement(&self, target: &Writer) -> bool {
+        target.replaces(&self.attempt.previous)
+            && self
+                .admitted
+                .as_ref()
+                .is_none_or(|g| target.pod_uid != g.target.pod_uid)
+    }
+
     pub fn valid_for(&self, id: &str) -> bool {
         let volume = &self.attempt.volume;
         self.attempt.server_id == id
@@ -132,13 +258,16 @@ impl History {
     }
 
     pub fn mounted(&self, mount: &Mount, game: &GameInstance) -> bool {
-        self.admitted.as_ref().is_some_and(|grant| {
-            game.server_id() == self.attempt.server_id
-                && game.game_started_at.timestamp() >= grant.effective_at
-                && mount.volume == self.attempt.volume
-                && mount.generation == grant.generation
-                && mount.writer == grant.target
-                && mount.writer.pod_uid == game.pod_uid
-        })
+        game.server_id() == self.attempt.server_id
+            && mount.writer.pod_uid == game.pod_uid
+            && match &self.admitted {
+                Some(grant) => {
+                    game.game_started_at.timestamp() >= grant.effective_at
+                        && mount.volume == self.attempt.volume
+                        && mount.generation == grant.generation
+                        && mount.writer == grant.target
+                }
+                None => self.initial(mount),
+            }
     }
 }

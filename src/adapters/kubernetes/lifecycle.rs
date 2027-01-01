@@ -3,7 +3,10 @@ use serde_json::{Value, json};
 use super::{API, Kubernetes, Server, Unavailable, set_url, token, version};
 use crate::{
     application::lifecycle::Platform,
-    domain::lifecycle::{Action, State},
+    domain::lifecycle::{
+        Action, State,
+        recovery::{History, Snapshot},
+    },
 };
 
 fn state_url(id: &str) -> String {
@@ -50,6 +53,27 @@ pub(super) fn scale_body(
 
 impl Platform for Kubernetes {
     type Version = Value;
+
+    async fn prepare_recovery(
+        &self,
+        server: &Server,
+        state: &mut State,
+    ) -> Result<(), Unavailable> {
+        self.prepare_writer(server, state).await
+    }
+
+    async fn recovery(
+        &self,
+        server: &Server,
+        history: &History,
+        probed: Option<&crate::domain::GameInstance>,
+    ) -> Result<Snapshot, Unavailable> {
+        let (snapshot, world) = self.current_mount(server, history).await?;
+        if probed.is_some() && world.game.as_ref() != probed {
+            return Err(Unavailable);
+        }
+        Ok(snapshot)
+    }
 
     async fn load(&self, server: &Server) -> Result<(State, Value), Unavailable> {
         let id = &server.server_id;

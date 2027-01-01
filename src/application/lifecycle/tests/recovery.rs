@@ -29,6 +29,56 @@ fn writer_state() -> State {
 }
 
 #[test]
+fn first_writer_is_recognized_only_on_its_enrolled_claim_and_generation() {
+    let mut saved = serde_json::to_value(writer_state()).unwrap();
+    saved["recovery"]["attempt"]["previous_generation"] = json!(1);
+    let state: State = serde_json::from_value(saved).unwrap();
+    let history = state.recovery.unwrap();
+    let game = GameInstance::new("factory", "pod-a", "2026-12-19T00:00:00Z").unwrap();
+    let mut mounted = json!({
+        "volume":proof()["attempt"]["volume"],
+        "writer":proof()["attempt"]["previous"],
+        "generation":1
+    });
+    assert!(history.mounted(&serde_json::from_value(mounted.clone()).unwrap(), &game));
+    mounted["generation"] = json!(2);
+    assert!(!history.mounted(&serde_json::from_value(mounted).unwrap(), &game));
+}
+
+#[test]
+fn authenticated_observation_must_be_complete_and_consistent_with_the_grant() {
+    let history = writer_state().recovery.unwrap();
+    let evidence = proof();
+    let mut data = json!({
+        "observed_at":evidence["observed_at"],
+        "evidence":evidence,
+        "mount":{"volume":evidence["attempt"]["volume"],
+            "writer":evidence["grant"]["target"],"generation":7}
+    });
+    let accepts =
+        |data| serde_json::from_value::<Snapshot>(data).is_ok_and(|s| s.accepted(&history, now()));
+    assert!(accepts(data.clone()));
+    for (field, value) in [
+        ("/mount/generation", json!(6)),
+        ("/mount/writer/pod_uid", json!("other")),
+        ("/mount/volume/handle", json!("other")),
+        (
+            "/observed_at",
+            json!(evidence["observed_at"].as_i64().unwrap() - 1),
+        ),
+        ("/evidence", Value::Null),
+    ] {
+        let mut invalid = data.clone();
+        *invalid.pointer_mut(field).unwrap() = value;
+        assert!(!accepts(invalid), "{field}");
+    }
+    data["mount"] = Value::Null;
+    assert!(accepts(data.clone()));
+    data.as_object_mut().unwrap().remove("mount");
+    assert!(!accepts(data));
+}
+
+#[test]
 fn persisted_recovery_requires_a_pre_loss_identity_and_a_monotonic_grant() {
     let mut saved = serde_json::to_value(writer_state()).unwrap();
     saved["recovery"]["admitted"] = proof()["grant"].clone();
@@ -42,7 +92,10 @@ fn persisted_recovery_requires_a_pre_loss_identity_and_a_monotonic_grant() {
     change["grant"]["generation"] = json!(8);
     assert!(accepts(change.clone()));
     change["grant"]["target"] = json!({"node_name":"third","node_uid":"node-c","pod_uid":"pod-c"});
-    assert!(accepts(change));
+    assert!(accepts(change.clone()));
+    change["grant"]["target"] =
+        json!({"node_name":"old","node_uid":"node-a","pod_uid":"new-on-original"});
+    assert!(!accepts(change));
     for path in [
         "/recovery/attempt/id",
         "/recovery/attempt/volume/pv_uid",
@@ -151,10 +204,16 @@ impl Platform for Replica {
     async fn scale(&self, _: &Server, _: Action) -> Result<(), Unavailable> {
         panic!("unfenced scale")
     }
-    async fn recovery(&self, _: &Server, _: &History) -> Result<Snapshot, Unavailable> {
+    async fn recovery(
+        &self,
+        _: &Server,
+        _: &History,
+        _: Option<&GameInstance>,
+    ) -> Result<Snapshot, Unavailable> {
         let current = self.proof.lock().unwrap().clone().ok_or(Unavailable)?;
         Ok(Snapshot {
-            evidence: serde_json::from_value(current).unwrap(),
+            observed_at: current["observed_at"].as_i64().unwrap(),
+            evidence: Some(serde_json::from_value(current).unwrap()),
             mount: serde_json::from_value(self.mount.lock().unwrap().clone().into()).unwrap(),
         })
     }

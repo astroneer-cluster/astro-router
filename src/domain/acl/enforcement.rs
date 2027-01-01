@@ -18,6 +18,15 @@ pub struct Lease {
 }
 
 impl Lease {
+    pub fn mounted(generation: u64, deadline: Instant) -> Self {
+        Self {
+            revision: generation,
+            deadline,
+            mode: Mode::Open,
+            networks: vec![],
+        }
+    }
+
     /// Only compile a route after validating the binding and the entire policy.
     pub fn compile(policy: &Policy, deadline: Instant) -> Option<Self> {
         let mut networks = Vec::new();

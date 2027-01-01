@@ -105,12 +105,12 @@ async fn relay_read_requires_delegation_and_fresh_evidence_for_one_server() {
 #[test]
 fn candidate_requires_a_pod_uid_and_distinguishes_restarts_in_one_pod() {
     let pod = "22e6ab68-04bb-4db4-b689-af6a0d44b966";
-    assert!(candidate("", "single").is_err());
-    assert!(candidate(pod, "").is_err());
-    assert!(candidate(pod, "../single").is_err());
-    let first = candidate(pod, "single").unwrap();
+    assert!(candidate("", Some("single")).is_err());
+    assert!(candidate(pod, Some("")).is_err());
+    assert!(candidate(pod, Some("../single")).is_err());
+    let first = candidate(pod, Some("single")).unwrap();
     assert!(first.starts_with(pod));
-    assert_ne!(first, candidate(pod, "single").unwrap());
+    assert_ne!(first, candidate(pod, Some("single")).unwrap());
 }
 
 #[derive(Default)]
