@@ -22,7 +22,7 @@ use volume::World;
 pub(super) struct Provider {
     client: Client,
     origin: Url,
-    profile: RecoveryProfile,
+    pub(super) profile: RecoveryProfile,
 }
 
 fn can_propose(profile: RecoveryProfile, history: &History, snapshot: &Snapshot, at: i64) -> bool {
@@ -141,7 +141,7 @@ impl Kubernetes {
         if profile == RecoveryProfile::LonghornQemu {
             // Reconnect through the Kubernetes Service instead of retrying
             // another pooled connection to the failed API server.
-            self.lease_retry = Some(
+            self.fresh_client = Some(
                 Self::api_client()?
                     .pool_max_idle_per_host(0)
                     .build()

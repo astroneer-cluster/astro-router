@@ -23,7 +23,7 @@ const MAX_RESOURCE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone)]
 pub struct Kubernetes {
     client: Client,
-    lease_retry: Option<Client>,
+    fresh_client: Option<Client>,
     leadership: Option<election::Permit>,
     provider: Option<recovery::Provider>,
 }
@@ -70,7 +70,7 @@ impl Kubernetes {
             .map_err(|_| "invalid Kubernetes client configuration")?;
         Ok(Self {
             client,
-            lease_retry: None,
+            fresh_client: None,
             leadership: None,
             provider: None,
         })
@@ -81,9 +81,41 @@ impl Kubernetes {
         url: String,
         token: &str,
     ) -> Result<Option<T>, Unavailable> {
-        Self::get_once(&self.client, &url, token)
+        self.get_bounded(&url, token, 1)
             .await
             .map_err(|_| Unavailable)
+    }
+
+    async fn get_bounded<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        token: &str,
+        retries: usize,
+    ) -> Result<Option<T>, RequestError> {
+        use std::time::Duration;
+        use tokio::time::{sleep, timeout};
+        let Some(fresh) = &self.fresh_client else {
+            return Self::get_once(&self.client, url, token).await;
+        };
+        // A pooled connection may still reach a failed API server. Leave
+        // time for a new Service connection within the same request budget.
+        let read = async {
+            let mut client = &self.client;
+            for _ in 0..retries {
+                let attempt = Self::get_once(client, url, token);
+                match timeout(Duration::from_millis(900), attempt).await {
+                    Err(_) | Ok(Err(RequestError::Transient)) => {
+                        client = fresh;
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                    Ok(result) => return result,
+                }
+            }
+            Self::get_once(client, url, token).await
+        };
+        timeout(REQUEST_TIMEOUT, read)
+            .await
+            .map_err(|_| RequestError::Transient)?
     }
 
     async fn get_once<T: DeserializeOwned>(

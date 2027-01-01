@@ -54,6 +54,22 @@ pub(super) fn scale_body(
 impl Platform for Kubernetes {
     type Version = Value;
 
+    async fn unchanged_writer(&self, server: &Server, uid: &str) -> Result<bool, Unavailable> {
+        if self
+            .provider
+            .as_ref()
+            .is_none_or(|p| p.profile != crate::adapters::RecoveryProfile::LonghornQemu)
+        {
+            return Ok(false);
+        }
+        let name = format!("{}-0", server.server_id);
+        let url = format!("{API}/api/v1/namespaces/astro-servers/pods/{name}");
+        let Some(pod) = self.get::<Value>(url, &token().await?).await? else {
+            return Ok(false);
+        };
+        Ok(version(&pod, "astro-servers", &name).is_ok() && pod["metadata"]["uid"] == uid)
+    }
+
     async fn prepare_recovery(
         &self,
         server: &Server,

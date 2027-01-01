@@ -8,7 +8,7 @@ use tokio::{
 };
 
 use super::{API, Kubernetes, RequestError, Unavailable, set_url, token, version};
-use crate::domain::election::{Candidate, Deadline, LEASE_DURATION, REQUEST_TIMEOUT};
+use crate::domain::election::{Candidate, Deadline, LEASE_DURATION};
 
 const NAME: &str = "astro-router-control";
 const INTERVAL: Duration = Duration::from_secs(3);
@@ -183,28 +183,9 @@ impl Leadership {
 
 impl Kubernetes {
     async fn read_lease(&self, url: &str, token: &str) -> Result<Value, RequestError> {
-        let end = tokio::time::Instant::now() + REQUEST_TIMEOUT;
-        let mut client = &self.client;
-        let read = async {
-            if let Some(fresh) = &self.lease_retry {
-                // Reserve time for two new Service connections even when a
-                // pooled connection to the failed API server hangs.
-                for _ in 0..2 {
-                    let attempt = Self::get_once(client, url, token);
-                    match tokio::time::timeout(Duration::from_millis(900), attempt).await {
-                        Err(_) | Ok(Err(RequestError::Transient)) => {
-                            client = fresh;
-                            sleep(Duration::from_millis(100)).await;
-                        }
-                        Ok(result) => return result,
-                    }
-                }
-            }
-            Self::get_once(client, url, token).await
-        };
-        let value = timeout_at(end, read)
-            .await
-            .map_err(|_| RequestError::Transient)??
+        let value = self
+            .get_bounded(url, token, 2)
+            .await?
             .ok_or(RequestError::Invalid)?;
         lease_uid(&value).map_err(|_| RequestError::Invalid)?;
         Ok(value)
@@ -238,7 +219,9 @@ impl Kubernetes {
         };
         match acquire.await {
             Ok(result) => Ok(result),
-            Err(RequestError::Transient | RequestError::Conflict) if self.lease_retry.is_some() => {
+            Err(RequestError::Transient | RequestError::Conflict)
+                if self.fresh_client.is_some() =>
+            {
                 Ok(None)
             }
             Err(_) => Err(Unavailable),
@@ -271,8 +254,17 @@ impl Kubernetes {
                 deadline: watch::channel(Some(Deadline::new(started))).0,
             };
             permit.check(&confirmed)?;
+            // Keep the elected controller's renewal requests off the
+            // workload connection pool. Never retry a renewal PUT.
+            let mut renewing = self.clone();
+            if self.fresh_client.is_some() {
+                renewing.client = Self::api_client()
+                    .map_err(|_| Unavailable)?
+                    .build()
+                    .map_err(|_| Unavailable)?;
+            }
             let leadership = Leadership {
-                kube: self.clone(),
+                kube: renewing,
                 permit: permit.clone(),
             };
             self.leadership = Some(permit);
@@ -322,6 +314,7 @@ impl Kubernetes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::election::REQUEST_TIMEOUT;
     use reqwest::Client;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -339,7 +332,7 @@ mod tests {
             client: client.clone(),
             leadership: None,
             provider: None,
-            lease_retry: retry.then_some(client),
+            fresh_client: retry.then_some(client),
         }
     }
 
@@ -372,6 +365,42 @@ mod tests {
             methods
         });
         (url, task)
+    }
+
+    #[tokio::test]
+    async fn protected_workload_get_reconnects_once_and_preserves_definitive_failures() {
+        for code in [0, 502, 503, 504] {
+            let (url, calls) = api(vec![(code, Value::Null), (200, json!({"id":"new"}))]).await;
+            let body = controller(true).get::<Value>(url, "token").await.unwrap();
+            assert_eq!(body.unwrap()["id"], "new");
+            assert_eq!(calls.await.unwrap(), ["GET", "GET"]);
+        }
+        for (enabled, code) in [(true, 403), (true, 404), (true, 409), (false, 503)] {
+            let (url, calls) = api(vec![(code, Value::Null), (200, empty())]).await;
+            let response = controller(enabled).get::<Value>(url, "token").await;
+            assert!(!matches!(response, Ok(Some(_))));
+            calls.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_workload_retry_is_bounded_and_never_replays_a_write() {
+        let (url, calls) = api(vec![
+            (503, Value::Null),
+            (503, Value::Null),
+            (503, Value::Null),
+        ])
+        .await;
+        let kube = controller(true);
+        assert!(kube.get::<Value>(url.clone(), "token").await.is_err());
+        assert!(kube.put(url, &empty(), "token").await.is_err());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), calls)
+                .await
+                .unwrap()
+                .unwrap(),
+            ["GET", "GET", "PUT"]
+        );
     }
 
     #[tokio::test]
