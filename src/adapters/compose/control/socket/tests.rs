@@ -128,6 +128,19 @@ async fn concurrent_joins_persist_before_acknowledgment_and_replay_after_complet
 }
 
 #[test]
+fn replay_requires_a_successful_directory_sync_after_rename() {
+    let (base, worker) = super::super::store::tests::failing_sync();
+    let submit = || worker.operation(RequestKind::Submit(Action::Start, "key".into()));
+    assert_eq!(submit().unwrap_err(), BUSY);
+    let record = worker.store.load(&worker.project).unwrap();
+    let id = record.lifecycle.active().unwrap().operation_id.clone();
+    assert_eq!(submit().unwrap_err(), BUSY);
+    assert_eq!(worker.operation(RequestKind::Lookup(id)).unwrap_err(), BUSY);
+    assert!(worker.store.initialize(&worker.project).is_err());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn capacity_blocks_new_keys_and_damaged_or_missing_state_cannot_be_recreated_by_a_request() {
     let (base, worker) = initialized();
     let mut record = worker.store.load(&worker.project).unwrap();

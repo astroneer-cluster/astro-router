@@ -233,6 +233,8 @@ impl Worker {
                     })?;
                 if *state != previous {
                     self.store.save(&self.project, &record).map_err(|_| BUSY)?;
+                } else {
+                    self.store.sync_directory().map_err(|_| BUSY)?;
                 }
                 let code = if op.state.active() {
                     StatusCode::ACCEPTED
@@ -244,6 +246,7 @@ impl Worker {
             RequestKind::Lookup(id) => {
                 state.expire(now());
                 let op = state.lookup(ROOT, &id).ok_or(StatusCode::NOT_FOUND)?;
+                self.store.sync_directory().map_err(|_| BUSY)?;
                 Ok(Json(op).into_response())
             }
             RequestKind::Status => unreachable!(),

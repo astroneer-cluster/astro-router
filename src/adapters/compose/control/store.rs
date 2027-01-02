@@ -53,7 +53,7 @@ pub(super) struct Store {
     base: PathBuf,
     owner: u32,
     // Blocking workers may outlive the task driving the service.
-    _writer: File,
+    writer: File,
 }
 
 impl Store {
@@ -64,7 +64,7 @@ impl Store {
         Ok(Self {
             base,
             owner: 0,
-            _writer: lock,
+            writer: lock,
         })
     }
 
@@ -81,8 +81,16 @@ impl Store {
                     lifecycle: State::automatic(&project.server_id),
                 },
             ),
-            _ => self.load(project).map(|_| ()),
+            _ => self.load(project).and_then(|_| self.sync_directory()),
         }
+    }
+
+    // A previous save may have completed rename but failed the final
+    // directory sync. A visible record alone does not confirm durability.
+    pub fn sync_directory(&self) -> Result<(), &'static str> {
+        self.writer
+            .sync_all()
+            .map_err(|_| "cannot sync Compose state directory")
     }
 
     pub fn load(&self, project: &Project) -> Result<Record, &'static str> {
@@ -118,7 +126,7 @@ impl Store {
             file.write_all(&serde_json::to_vec(record)?)?;
             file.sync_all()?;
             fs::rename(&temp, self.path(project))?;
-            File::open(&self.base)?.sync_all()
+            self.writer.sync_all()
         };
         if write().is_err() {
             let _ = fs::remove_file(temp);
@@ -140,7 +148,7 @@ pub(super) mod tests {
         let owner = fs::metadata(&base).unwrap().uid();
         (
             Store {
-                _writer: File::open(&base).unwrap(),
+                writer: File::open(&base).unwrap(),
                 base,
                 owner,
             },
@@ -158,6 +166,15 @@ pub(super) mod tests {
             store.base.clone(),
             super::super::Worker::new(project, std::sync::Arc::new(store), Default::default()),
         )
+    }
+
+    pub(in crate::adapters::compose::control) fn failing_sync() -> (PathBuf, super::super::Worker) {
+        let (base, mut worker) = initialized();
+        // Linux rejects fsync on /dev/null. The checkpoint itself remains
+        // readable so this simulates a failed directory sync after rename.
+        std::sync::Arc::get_mut(&mut worker.store).unwrap().writer =
+            File::open("/dev/null").unwrap();
+        (base, worker)
     }
 
     #[test]

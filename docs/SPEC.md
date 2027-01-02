@@ -187,6 +187,8 @@ Serve the [local control API](https://github.com/astroneer-cluster/astroneeer-cl
 
 Verify root-only access, safe stale socket handling, replay, competing requests, replacement during an active command, recovery after a timeout and independent progress on a second project.
 
+After a failed directory sync, require a successful sync before confirming a visible operation by replay or lookup. Retry a busy status request later. A shutdown signal during inspection prevents a fresh mutation. Allow in-flight commands to finish under the existing deadline before starting a replacement controller.
+
 ## Checker readiness
 
 The controller reads `GET https://{server_id}-checker.astro-servers.svc:8443/status` for the selected server. Use the platform-approved server ID, verify the checker CA and service hostname, and present a router health client certificate. Limit the call to three seconds and accept an HTTP 200 JSON response of at most 64 KiB. Use the cluster checker CA for trust and connect directly to the registered Service without redirects.
