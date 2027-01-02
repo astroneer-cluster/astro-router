@@ -36,6 +36,7 @@ impl Phase {
 }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Operation {
     pub server_id: String,
     pub operation_id: String,
@@ -45,12 +46,14 @@ pub struct Operation {
 }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq, Hash)]
+#[serde(deny_unknown_fields)]
 struct Request {
     actor: String,
     key_digest: [u8; 32],
 }
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct Record {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     initial: bool,
@@ -70,6 +73,7 @@ pub enum Intent {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct State {
     server_id: String,
     pub intent: Intent,

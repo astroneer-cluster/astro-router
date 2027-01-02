@@ -1,0 +1,25 @@
+{
+  "server_id": "factory",
+  "intent": "stopped",
+  "operations": [
+    {
+      "operation": {
+        "server_id": "factory",
+        "operation_id": "router-4f8dc8a5-7465-43a4-bac0-0026be867c53",
+        "action": "stop",
+        "state": "succeeded",
+        "reason": "stopped"
+      },
+      "requests": [
+        {
+          "actor": "owner",
+          "key_digest": [108, 69, 203, 114, 163, 110, 99, 213, 34, 170, 84, 237, 138, 219, 215, 162, 154, 152, 148, 116, 242, 247, 126, 4, 88, 175, 136, 0, 86, 78, 243, 203]
+        }
+      ],
+      "deadline": 400,
+      "completed_at": 110
+    }
+  ],
+  "attempts": 0,
+  "retry_at": 0
+}

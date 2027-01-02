@@ -1,0 +1,46 @@
+{
+  "server_id": "factory",
+  "intent": "maintenance",
+  "operations": [
+    {
+      "operation": {
+        "server_id": "factory",
+        "operation_id": "router-b65b4ac2-22a8-44e3-9903-f48ce86b5f2a",
+        "action": "stop",
+        "state": "succeeded",
+        "reason": "stopped"
+      },
+      "requests": [
+        {
+          "actor": "owner",
+          "key_digest": [108, 69, 203, 114, 163, 110, 99, 213, 34, 170, 84, 237, 138, 219, 215, 162, 154, 152, 148, 116, 242, 247, 126, 4, 88, 175, 136, 0, 86, 78, 243, 203]
+        }
+      ],
+      "deadline": 400,
+      "completed_at": 110
+    },
+    {
+      "operation": {
+        "server_id": "factory",
+        "operation_id": "router-02bf6352-c109-48f9-9e55-fd69dd3bb345",
+        "action": "start",
+        "state": "running",
+        "reason": null
+      },
+      "requests": [
+        {
+          "actor": "owner",
+          "key_digest": [204, 237, 40, 198, 220, 63, 153, 194, 57, 106, 94, 170, 215, 50, 191, 107, 40, 20, 35, 53, 137, 43, 28, 208, 230, 175, 108, 219, 83, 245, 204, 250]
+        },
+        {
+          "actor": "operator",
+          "key_digest": [88, 57, 50, 22, 3, 43, 230, 37, 119, 132, 172, 12, 106, 115, 239, 178, 160, 132, 226, 123, 76, 255, 241, 230, 172, 238, 123, 126, 106, 185, 59, 16]
+        }
+      ],
+      "deadline": 1020,
+      "completed_at": null
+    }
+  ],
+  "attempts": 1,
+  "retry_at": 124
+}
