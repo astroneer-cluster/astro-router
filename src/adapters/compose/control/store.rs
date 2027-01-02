@@ -129,7 +129,7 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::domain::lifecycle::{Action, Actual, Intent, Phase};
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -148,6 +148,15 @@ mod tests {
                 server_id: "factory".into(),
                 directory: "/srv/factory".into(),
             },
+        )
+    }
+
+    pub(in crate::adapters::compose::control) fn initialized() -> (PathBuf, super::super::Worker) {
+        let (store, project) = fixture();
+        store.initialize(&project).unwrap();
+        (
+            store.base.clone(),
+            super::super::Worker::new(project, std::sync::Arc::new(store), Default::default()),
         )
     }
 
@@ -210,24 +219,19 @@ mod tests {
 
     #[tokio::test]
     async fn replacement_expires_overdue_work_before_touching_the_project() {
-        let (store, project) = fixture();
-        store.initialize(&project).unwrap();
-        let mut record = store.load(&project).unwrap();
+        let (base, worker) = initialized();
+        let mut record = worker.store.load(&worker.project).unwrap();
         let op = record
             .lifecycle
             .submit("root", "overdue", Action::Start, 100)
             .unwrap();
-        store.save(&project, &record).unwrap();
-        let worker = super::super::Worker {
-            project,
-            store: std::sync::Arc::new(store),
-        };
+        worker.store.save(&worker.project, &record).unwrap();
         assert_eq!(worker.reconcile().await, Err("expired operation"));
         let reloaded = worker.store.load(&worker.project).unwrap();
         let result = reloaded.lifecycle.lookup("root", &op.operation_id).unwrap();
         assert_eq!(result.state, Phase::Failed);
         assert_eq!(result.reason.as_deref(), Some("startup_timeout"));
         worker.reconcile().await.unwrap();
-        fs::remove_dir_all(&worker.store.base).unwrap();
+        fs::remove_dir_all(base).unwrap();
     }
 }

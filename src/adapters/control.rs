@@ -32,6 +32,8 @@ mod acl;
 mod dynamic;
 mod operations;
 use dynamic::{Dynamic, RelayApi};
+#[cfg(target_os = "linux")]
+pub(super) use operations::single;
 
 type SharedReports = Arc<tokio::sync::Mutex<Reports>>;
 

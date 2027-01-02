@@ -156,15 +156,25 @@ impl Project {
 pub struct Status<'a> {
     server_id: &'a str,
     pub ready: bool,
-    reason: &'static str,
+    pub(super) reason: &'static str,
+}
+
+impl Project {
+    pub(super) async fn readiness(&self) -> Status<'_> {
+        let reason = self.observe().await.unwrap_or_else(|reason| reason);
+        Status {
+            server_id: &self.server_id,
+            ready: reason == "ready",
+            reason,
+        }
+    }
 }
 
 pub async fn check(id: &str) -> Result<Status<'_>, &'static str> {
     let (project, _lock) = Project::open(id)?;
-    let reason = project.observe().await.unwrap_or_else(|reason| reason);
+    let status = project.readiness().await;
     Ok(Status {
         server_id: id,
-        ready: reason == "ready",
-        reason,
+        ..status
     })
 }
