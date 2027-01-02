@@ -15,6 +15,7 @@ const USAGE: &str = "Usage: astro-router [--help]
        astro-router check-route <server-id> <registration-uid> <route-revision>
        astro-router check-route-resources <server-id> <origin-service> <origin-port>
        astro-router compose-runtime <server-id> <status|start|stop>
+       astro-router compose-readiness <server-id>
        astro-router check-readiness <server-id> <pod-uid> <game-started-at>";
 
 #[tokio::main(flavor = "current_thread")]
@@ -36,6 +37,23 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => config_error(&error),
         },
+        #[cfg(target_os = "linux")]
+        [command, server] if command == "compose-readiness" => {
+            let Some(id) = server.to_str() else {
+                return config_error(USAGE);
+            };
+            match adapters::compose::readiness::check(id).await {
+                Ok(status) => {
+                    println!("{}", serde_json::to_string(&status).unwrap());
+                    if status.ready {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(error) => config_error(error),
+            }
+        }
         [command, server, action] if command == "compose-runtime" => {
             let (Some(id), Some(action)) = (server.to_str(), action.to_str()) else {
                 return config_error(USAGE);

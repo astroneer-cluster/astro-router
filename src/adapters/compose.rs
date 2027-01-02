@@ -9,10 +9,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::{lifecycle::Action, valid_server_id};
 
+#[cfg(target_os = "linux")]
+pub mod readiness;
+
 // Ask Compose for only the identity and state fields. Labels in its default
 // JSON output are comma-separated and can themselves contain commas.
 const PS_FORMAT: &str = concat!(
-    r#"{"project":{{json .Project}},"#,
+    r#"{"project":{{json .Project}},"id":{{json .ID}},"#,
     r#""directory":{{json (.Label "com.docker.compose.project.working_dir")}},"#,
     r#""service":{{json .Service}},"state":{{json .State}},"#,
     r#""oneoff":{{json (.Label "com.docker.compose.oneoff")}}}"#,
@@ -32,7 +35,7 @@ struct Project {
 }
 
 impl Registry {
-    fn select(&self, id: &str) -> Result<&Project, &'static str> {
+    fn select(self, id: &str) -> Result<Project, &'static str> {
         let mut ids = HashSet::new();
         let mut paths = HashSet::new();
         for project in &self.projects {
@@ -45,7 +48,7 @@ impl Registry {
             }
         }
         self.projects
-            .iter()
+            .into_iter()
             .find(|project| project.server_id == id)
             .ok_or("unknown Compose server")
     }
@@ -65,6 +68,7 @@ enum State {
 
 #[derive(Deserialize)]
 struct Container {
+    id: String,
     project: String,
     directory: PathBuf,
     service: String,
@@ -106,6 +110,17 @@ impl Runtime<'_> {
 }
 
 impl Project {
+    fn open(id: &str) -> Result<(Self, fs::File), &'static str> {
+        let bytes = super::credential("ROUTER_COMPOSE_REGISTRY_FILE")
+            .map_err(|_| "cannot load ROUTER_COMPOSE_REGISTRY_FILE")?;
+        let registry: Registry =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid Compose registry")?;
+        let project = registry.select(id)?;
+        let lock = project.lock()?;
+        project.verify_services()?;
+        Ok((project, lock))
+    }
+
     fn lock(&self) -> Result<fs::File, &'static str> {
         let canonical =
             fs::canonicalize(&self.directory).map_err(|_| "missing project directory")?;
@@ -129,9 +144,9 @@ impl Project {
         Ok(directory)
     }
 
-    fn command(&self, args: &[&str], deadline: &str) -> Result<Vec<u8>, &'static str> {
-        let output = Command::new("/usr/bin/timeout")
-            .env_clear()
+    fn docker(deadline: &str) -> Result<Command, &'static str> {
+        let mut cmd = Command::new("/usr/bin/timeout");
+        cmd.env_clear()
             .env(
                 "PATH",
                 env::var_os("PATH").ok_or("missing executable search path")?,
@@ -142,17 +157,29 @@ impl Project {
                 "docker",
                 "--host",
                 "unix:///var/run/docker.sock",
-                "compose",
-                "--project-name",
-                &self.server_id,
-                "--project-directory",
-            ])
-            .arg(&self.directory)
-            .arg("--file")
-            .arg(self.directory.join("compose.yml"))
-            .arg("--file")
-            .arg(self.directory.join("compose.checker.yml"))
-            .args(args)
+            ]);
+        Ok(cmd)
+    }
+
+    fn command(&self, args: &[&str], deadline: &str) -> Result<Vec<u8>, &'static str> {
+        let mut cmd = Self::docker(deadline)?;
+        cmd.args([
+            "compose",
+            "--project-name",
+            &self.server_id,
+            "--project-directory",
+        ])
+        .arg(&self.directory)
+        .arg("--file")
+        .arg(self.directory.join("compose.yml"))
+        .arg("--file")
+        .arg(self.directory.join("compose.checker.yml"))
+        .args(args);
+        Self::execute(cmd)
+    }
+
+    fn execute(mut cmd: Command) -> Result<Vec<u8>, &'static str> {
+        let output = cmd
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -176,8 +203,8 @@ impl Project {
         Ok(())
     }
 
-    fn inspect(&self) -> Result<Runtime<'_>, &'static str> {
-        let rows = self.command(&["ps", "--all", "--format", PS_FORMAT], "10s")?;
+    fn containers(&self, args: &[&str]) -> Result<[Container; 2], &'static str> {
+        let rows = self.command(args, "10s")?;
         let mut game = None;
         let mut checker = None;
         for row in serde_json::Deserializer::from_slice(&rows).into_iter::<Container>() {
@@ -189,15 +216,23 @@ impl Project {
                 return Err("untrusted Compose container");
             }
             match row.service.as_str() {
-                "astroneer" if game.is_none() => game = Some(row.state),
-                "checker" if checker.is_none() => checker = Some(row.state),
+                "astroneer" if game.is_none() => game = Some(row),
+                "checker" if checker.is_none() => checker = Some(row),
                 _ => return Err("unexpected or duplicate Compose container"),
             }
         }
+        Ok([
+            game.ok_or("missing game container")?,
+            checker.ok_or("missing checker container")?,
+        ])
+    }
+
+    fn inspect(&self) -> Result<Runtime<'_>, &'static str> {
+        let [game, checker] = self.containers(&["ps", "--all", "--format", PS_FORMAT])?;
         Ok(Runtime {
             server_id: &self.server_id,
-            astroneer: game.ok_or("missing game container")?,
-            checker: checker.ok_or("missing checker container")?,
+            astroneer: game.state,
+            checker: checker.state,
         })
     }
 }
@@ -209,13 +244,7 @@ pub fn run(id: &str, verb: &str) -> Result<String, &'static str> {
         "stop" => Some(Action::Stop),
         _ => return Err("expected status, start or stop"),
     };
-    let bytes = super::credential("ROUTER_COMPOSE_REGISTRY_FILE")
-        .map_err(|_| "cannot load ROUTER_COMPOSE_REGISTRY_FILE")?;
-    let registry: Registry =
-        serde_json::from_slice(&bytes).map_err(|_| "invalid Compose registry")?;
-    let project = registry.select(id)?;
-    let _lock = project.lock()?;
-    project.verify_services()?;
+    let (project, _lock) = Project::open(id)?;
     let mut runtime = project.inspect()?;
     if let Some(target) = action
         && !runtime.reached(target)

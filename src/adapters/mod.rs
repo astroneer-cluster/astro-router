@@ -86,28 +86,29 @@ impl Health for CheckerClient {
             "https://{}-checker.astro-servers.svc:8443/status",
             game.server_id()
         );
-        let mut response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| "checker request failed")?;
-        if response.status() != StatusCode::OK {
-            return Err("checker did not return HTTP 200");
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "incomplete checker status")?
-        {
-            if chunk.len() > MAX_STATUS_BYTES - body.len() {
-                return Err("checker status exceeds the size limit");
-            }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).map_err(|_| "invalid checker status")
+        checker_response(self.client.get(url)).await
     }
+}
+
+async fn checker_response<T: serde::de::DeserializeOwned>(
+    request: reqwest::RequestBuilder,
+) -> Result<T, &'static str> {
+    let mut response = request.send().await.map_err(|_| "checker request failed")?;
+    if response.status() != StatusCode::OK {
+        return Err("checker did not return HTTP 200");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "incomplete checker status")?
+    {
+        if chunk.len() > MAX_STATUS_BYTES - body.len() {
+            return Err("checker status exceeds the size limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| "invalid checker status")
 }
 
 fn credential(variable: &str) -> Result<Vec<u8>, String> {

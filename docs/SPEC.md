@@ -10,6 +10,7 @@
 | `check-route-resources` | Checks a prepared v2 route and its Kubernetes resources using in-cluster read permissions. |
 | `check-readiness` | Checks one current game instance against its checker. |
 | `compose-runtime` | Reads, starts or stops one registered local Compose project. |
+| `compose-readiness` | Checks the current game and checker in one registered Linux Compose project. |
 
 ## Control contract
 
@@ -152,6 +153,18 @@ Use Compose `start` to bring up both services and `stop` to shut them down with 
 After an independent game restart, a running checker can retain the previous network namespace with `network_mode: service:astroneer`. If the game serves UDP but the checker reports `udp_port_not_bound`, compare both network namespaces. When they differ, stop just the checker in that project and run `compose-runtime <server-id> start` to rejoin the running game's network. Verify the new sample through `run/checker.sock`.
 
 Check two isolated direct-publish projects with simulated game processes and real checkers, including both stopped, checker-only stop, replay and cross-project isolation. Exercise invalid registrations, mismatched runtime identities, Docker recovery and timeouts with fixtures. The [Compose lifecycle follow-up](https://github.com/astroneer-cluster/astro-router/issues/9) adds the permission-restricted Unix control socket, durable operation reconciliation and current-instance readiness through `run/checker.sock`.
+
+### Compose readiness
+
+Run `astro-router compose-readiness <server-id>` as root on the local Linux Docker host under the same project lock and registration rules. The caller needs permission to inspect both containers' network namespaces through Linux procfs and connect to the checker socket. Membership in the Docker group alone can leave those namespaces unreadable. Use a local Docker daemon in the host PID namespace and the trusted Compose template with `./run` bound at `/run/astroneer-checker`. The command returns JSON such as `{"server_id":"factory","ready":true,"reason":"ready"}` and succeeds only when ready. Keep the `compose-runtime` output stable.
+
+Resolve the full container IDs with Compose and inspect the running game and checker before and after the Unix request. Require the same IDs, Docker start times, network namespace device/inode and socket device/inode throughout. The checker must share the game's namespace. Only call `GET /status` through the registered project's `run/checker.sock` with a three-second timeout, no redirects, HTTP 200 and a 64 KiB response limit. Keep the socket path within Linux's Unix socket path limit.
+
+Follow the [integrated timing contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#compose-readiness-for-the-local-router) from [checker #20](https://github.com/astroneer-cluster/astro-checker/issues/20). Require the registered server ID, `game.StartedAt < local.probe_started_at <= local.checked_at`, `local.sample_age_ms` between 0 and 30000, state `ready`, a bound UDP port, an RCON response and a nonblank world. Reject probes starting at or before the current checker's start and future completion times. Missing timing data from an older checker cannot complete startup.
+
+Report `game_stopped` for an exited or created game, `checker_unavailable` for a stopped or unreachable checker and `rcon_unavailable` for a fresh RCON failure with a bound UDP port. An incomplete Compose project returns `runtime_unavailable`. Unreadable or different namespaces yield `namespace_unavailable` or `namespace_mismatch`. A changed pair returns `runtime_changed`. Stale probes, a different server and other negative game observations yield `stale_sample`, `checker_mismatch` and `game_unready`. An invalid registration, busy project or invalid service list fails before the readiness check.
+
+Verify a probe spanning a game restart, an instance changing during the request, different namespaces, stale and malformed samples, and separate results for a stopped game, an unavailable checker and RCON-only failure. Exercise two isolated projects with real checkers and confirm the other project's sockets and direct mappings survive.
 
 ## Checker readiness
 
