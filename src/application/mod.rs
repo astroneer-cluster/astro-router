@@ -68,9 +68,13 @@ async fn probe<'a>(
     };
     let mut sample = None;
     if let Workload::Running(game) = &workload {
-        let response = checker.status(game).await;
+        let mut response = checker.status(game).await;
+        let received = std::time::Instant::now();
         let latest = workloads.read(server).await?;
         if matches!(&latest, Workload::Running(current) if current == game) {
+            if let Ok(status) = &mut response {
+                status.account_for_delay(received.elapsed());
+            }
             sample = Some(response);
         }
         workload = latest;

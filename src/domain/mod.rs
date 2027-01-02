@@ -105,6 +105,12 @@ pub enum Observation {
 }
 
 impl CheckerStatus {
+    pub(crate) fn account_for_delay(&mut self, delay: std::time::Duration) {
+        if let Some(age) = &mut self.sample.local.sample_age_ms {
+            *age = age.saturating_add(delay.as_millis().try_into().unwrap_or(u64::MAX));
+        }
+    }
+
     pub fn ready_for(&self, game: &GameInstance) -> bool {
         self.observation(game) == Observation::Ready
     }

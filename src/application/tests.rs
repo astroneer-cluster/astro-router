@@ -101,6 +101,30 @@ async fn rejects_replacement_or_restart_and_discards_a_sample_if_recheck_fails()
 }
 
 #[tokio::test]
+async fn a_sample_can_expire_during_the_final_workload_read() {
+    struct SlowKubernetes;
+    impl Workloads for SlowKubernetes {
+        async fn read(&self, _: &Server) -> Result<Workload, Unavailable> {
+            tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+            Ok(running("podA", START))
+        }
+    }
+
+    let servers = registry();
+    let mut sample = ready();
+    sample["local"]["sample_age_ms"] = json!(30_000);
+    let status = read_status(
+        servers.get("factory").unwrap(),
+        &SlowKubernetes,
+        &FakeChecker(Some(sample)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status.reason, "stale_sample");
+    assert!(status.ready_instance.is_none());
+}
+
+#[tokio::test]
 async fn distinguishes_unavailable_mismatched_stale_and_loading_checks() {
     let servers = registry();
     let mut mismatch = ready();

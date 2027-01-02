@@ -7,6 +7,7 @@ use super::*;
 use crate::domain::{CheckerStatus, GameInstance, lifecycle::Phase, registry::Registry};
 
 mod recovery;
+mod startup;
 
 struct Fake {
     state: Lock<State>,

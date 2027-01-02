@@ -150,10 +150,11 @@ impl Lifecycle {
         let initial = state.clone();
         state.expire(now());
         let mut scale = None;
+        let mut ready_guard = None;
         if state.intent == Intent::Maintenance {
             state.interrupt(now());
         } else if let Some(action) = state.target(server.policy) {
-            let actual = if action == Action::Start && server.recovery.is_some() {
+            let mut actual = if action == Action::Start && server.recovery.is_some() {
                 if state == initial
                     && let Some(uid) = state.idle_writer_uid()
                     && platform.unchanged_writer(server, uid).await?
@@ -179,12 +180,23 @@ impl Lifecycle {
                     .await
                     .unwrap_or(Actual::Unavailable)
             };
+            if actual == Actual::Ready && state.active().is_some() {
+                // A replay can hold the lock without changing resourceVersion.
+                // Never carry a ready sample across that wait.
+                ready_guard = self.0.try_lock().ok();
+                if ready_guard.is_none() {
+                    actual = Actual::Unready;
+                }
+            }
             scale = state.advance(action, actual, now());
         }
         // The observation may have raced a new request. A stale resourceVersion
         // aborts this tick before it can change the workload.
         if state != initial {
-            let _guard = self.0.lock().await;
+            let _guard = match ready_guard {
+                Some(guard) => guard,
+                None => self.0.lock().await,
+            };
             platform.save(server, &state, version).await?;
             if let Some(action) = scale {
                 if action == Action::Start && server.recovery.is_some() {
