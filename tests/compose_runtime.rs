@@ -9,6 +9,9 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "compose_runtime/readiness.rs"]
+mod readiness;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -23,6 +26,16 @@ set -eu
 dir=${0%/*}
 test "$1" = --host
 test "$2" = unix:///var/run/docker.sock
+if [ "$3" = inspect ]; then
+    test "$4" = --type
+    test "$5" = container
+    test "$6" = --format
+    test "$8" = "$(printf '%064d' 1)"
+    test "$9" = "$(printf '%064d' 2)"
+    echo inspect >> "$dir/calls"
+    cat "$dir/instances"
+    exit 0
+fi
 test "$3" = compose
 test "$4" = --project-name
 test "$5" = factory
@@ -49,6 +62,7 @@ case "$1" in
     cat "$dir/services"
     ;;
   ps)
+    if [ "$2" = --no-trunc ]; then shift; fi
     test "$#" = 4
     test "$2" = --all
     test "$3" = --format
@@ -85,7 +99,8 @@ esac
     fn states(&self, file: &str, game: &str, checker: &str) {
         let row = |service: &str, state: &str| {
             json!({
-                "project":"factory","directory":self.0,"service":service,"state":state,"oneoff":"False"
+                "project":"factory","directory":self.0,"service":service,"state":state,"oneoff":"False",
+                "id":format!("{:064}", if service == "astroneer" { 1 } else { 2 })
             })
         };
         fs::write(

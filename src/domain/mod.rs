@@ -67,8 +67,14 @@ pub(crate) fn valid_server_id(id: &str) -> bool {
 
 #[derive(Deserialize)]
 pub struct CheckerStatus {
-    server_id: String,
     pod_uid: String,
+    #[serde(flatten)]
+    sample: CheckerSample,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CheckerSample {
+    server_id: String,
     local: LocalStatus,
     world: Option<World>,
 }
@@ -104,7 +110,8 @@ impl CheckerStatus {
     }
 
     pub fn checked_at(&self) -> Option<String> {
-        self.local
+        self.sample
+            .local
             .checked_at
             .as_ref()
             .filter(|time| DateTime::parse_from_rfc3339(time).is_ok())
@@ -112,13 +119,52 @@ impl CheckerStatus {
     }
 
     pub fn observation(&self, game: &GameInstance) -> Observation {
-        if self.server_id != game.server_id || self.pod_uid != game.pod_uid {
+        if self.pod_uid != game.pod_uid {
+            return Observation::Mismatch;
+        }
+        self.sample
+            .observation(game.server_id(), game.game_started_at)
+    }
+}
+
+impl CheckerSample {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn compose_reason(
+        &self,
+        server_id: &str,
+        started_at: DateTime<FixedOffset>,
+    ) -> &'static str {
+        let now: DateTime<chrono::Utc> = std::time::SystemTime::now().into();
+        if self
+            .local
+            .checked_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .is_some_and(|end| end > now)
+        {
+            return "stale_sample";
+        }
+        match self.observation(server_id, started_at) {
+            Observation::Mismatch => "checker_mismatch",
+            Observation::Stale => "stale_sample",
+            Observation::Ready => "ready",
+            _ if self.local.udp_bound && !self.local.rcon_responded => "rcon_unavailable",
+            _ => "game_unready",
+        }
+    }
+
+    pub(crate) fn observation(
+        &self,
+        server_id: &str,
+        started_at: DateTime<FixedOffset>,
+    ) -> Observation {
+        if self.server_id != server_id {
             return Observation::Mismatch;
         }
         if self.local.checked_at.is_none() {
             return Observation::Waiting;
         }
-        if !self.local.is_current(game.game_started_at) {
+        if !self.local.is_current(started_at) {
             return Observation::Stale;
         }
         if self.local.state == "starting" {
