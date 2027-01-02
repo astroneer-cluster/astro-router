@@ -27,7 +27,7 @@ Use these steps for every repository change.
 
 ### GitHub Project issue management
 
-Use the [Astroneer Cluster board](https://github.com/orgs/astroneer-cluster/projects/3/views/1) and [priority table](https://github.com/orgs/astroneer-cluster/projects/3/views/2) throughout steps 3–7.
+Use the [Astroneer Cluster board](https://github.com/orgs/astroneer-cluster/projects/4/views/1) and [priority table](https://github.com/orgs/astroneer-cluster/projects/4/views/2) throughout steps 3–7.
 
 - **Register.** For cross-repository work, add the owning issue as a GitHub sub-issue of the parent in `astroneer-cluster/orchestrator`. Open orchestrator issues and sub-issues of project items are added automatically. Verify membership for every issue. Use the issue’s **Projects** menu to add standalone child-repository issues and any missing items to Astroneer Cluster.
 - **Plan.** Set `Status` to `Todo` for new work. Set `우선순위` to P0, P1 or P2 in delivery order, with P0 first. A parent used only for tracking may omit priority. Record the next action and any blocking issue references in `다음 작업 및 선행 조건`.
