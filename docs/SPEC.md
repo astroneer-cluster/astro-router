@@ -165,6 +165,16 @@ Run this check by hand with `astro-router check-readiness <server-id> <pod-uid> 
 
 The routing table uses the external `IP:port` or the unique relay listener port that the load balancer maps it to. Two DNS names pointing to the same IP and `8777/UDP` are indistinguishable to the router. With different destination IPs, both servers can use public `8777/UDP` and map it to different internal Service ports. Forward client datagrams unchanged and apply per-server and per-client flow tracking and idle limits. An idle timeout closes only the affected UDP flow.
 
+### Planned replacement experiment
+
+For [#29](https://github.com/astroneer-cluster/astro-router/issues/29), reproduce a change of serving replica on loopback with two worlds and two replicas of the static relay. Use the same client sockets against both worlds. Keep one group on the surviving replica, move another during live traffic and probe both worlds with a new client after retirement.
+
+Record each request at the client and game and each reply at the game and client on a single monotonic clock. Correlate by world, client and sequence. Include the selected listener, actual game-facing peer, reply source, duplicates and the longest per-flow gap between deliveries. Hold one set of game replies across retirement and send one set of requests to the stale endpoint. Check both directions independently. Reject any cross-world delivery, wrong reply source or loss on the unaffected replica. Compare with keeping established flows on the original listener until they finish.
+
+Run `cargo test --locked planned_replacement -- --nocapture` to compare both cases. Set `ROUTER_TEST_TRACE=1` to print the 12 established flows over 40 exchanges each. Sequence 18 waits for the destinations of sequence 19 to open. In the replacement case, retire replica 0 before releasing those replies and direct sequence 20 to the old listener for the six moved flows. In the drain case the original listeners serve all established flows through sequence 39. Probe both surviving listeners from a new socket after retirement.
+
+After retirement, passive sockets reserve the old listener addresses and count stale requests. Reply intervals include test pacing and synchronization. The fixture controls endpoint selection and the retirement boundary. Measure Kubernetes Service convergence and Steam continuity separately. Keep the [empty-world rollout policy](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/guides/provisioning.md#empty-world-playit-relay-rollout) until isolated replacement, rollback and socket owner loss have been verified.
+
 ### Optional relay diagnostics
 
 Set `ROUTER_RELAY_STATS_ENABLED=true` on control and relay to enable authenticated reporting. The default is off. Static sites opting in need the same relay mTLS credentials, port 8445 connectivity, downward API identity, Pod IP preservation and control Pod read permission described under dynamic delivery. Counter collection is independent of route distribution and ACKs. The relay retains its existing UDP limits and has no Kubernetes token.

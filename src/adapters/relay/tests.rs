@@ -1,5 +1,7 @@
 use super::*;
 
+mod replacement;
+
 #[test]
 fn a_held_registration_reserves_its_listener_without_affecting_another_world() {
     let registry = Registry::parse(
