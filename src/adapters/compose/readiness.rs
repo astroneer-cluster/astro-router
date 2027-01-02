@@ -130,7 +130,7 @@ impl Project {
         })
     }
 
-    async fn observe(&self) -> Result<&'static str, &'static str> {
+    pub(super) async fn observe(&self) -> Result<&'static str, &'static str> {
         let before = self.current_pair()?;
         let client = Client::builder()
             .unix_socket(self.directory.join("run/checker.sock"))

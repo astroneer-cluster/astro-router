@@ -166,6 +166,14 @@ Report `game_stopped` for an exited or created game, `checker_unavailable` for a
 
 Verify a probe spanning a game restart, an instance changing during the request, different namespaces, stale and malformed samples, and separate results for a stopped game, an unavailable checker and RCON-only failure. Exercise two isolated projects with real checkers and confirm the other project's sockets and direct mappings survive.
 
+### Durable Compose operation state
+
+Follow [the integrated contract](https://github.com/astroneer-cluster/astroneeer-cluster/issues/205). On the local Docker host, use root and `astro-router compose-init <server-id>` to opt a registered project into local control. Create a missing record only on explicit initialization. Preserve valid records, reject damaged state and bind each record to the canonical project directory and ID. Use automatic intent with on-demand policy and empty history for a new record.
+
+Run one `astro-router compose-control` process. Require root-owned private state in `/var/lib/astro-router/compose` (0700) and `<server-id>.json` (0600), with trusted ancestors and no links. Acquire the controller lock before starting workers. Use one worker per registered project and the same directory lock as `compose-runtime`. Persist operation history, intent, attempt and retry time by writing and syncing a private temporary file, atomic replacement and directory sync. Missing or invalid state cannot trigger Docker commands.
+
+Only an active operation can change the containers. Fail expired work before issuing a command. Inspect the registered containers again before every decision, including after a controller replacement or uncertain command result. Write each attempt before invoking Compose and keep the project lock with the bounded child command. A failed inspection or a busy project leaves the retry budget intact. Start waits for Docker recovery, checks both services and requires current checker readiness. A running pair with a missing checker response or RCON failure stays pending. Stop waits for both services to stop and keeps stopped intent across controller replacement. Allow up to five mutation attempts with waits of 2, 4, 8, 16 and 32 seconds and absolute deadlines of 15 minutes for start and five minutes for stop. Verify missing or corrupted records, replacement after checkpoint, retry exhaustion, duplicate associations, stopped intent and isolation.
+
 ## Checker readiness
 
 The controller reads `GET https://{server_id}-checker.astro-servers.svc:8443/status` for the selected server. Use the platform-approved server ID, verify the checker CA and service hostname, and present a router health client certificate. Limit the call to three seconds and accept an HTTP 200 JSON response of at most 64 KiB. Use the cluster checker CA for trust and connect directly to the registered Service without redirects.

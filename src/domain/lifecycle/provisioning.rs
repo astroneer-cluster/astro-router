@@ -34,14 +34,7 @@ impl Slot {
         if now >= deadline {
             return Err(Reject::Conflict);
         }
-        let mut lifecycle = State {
-            server_id: id.into(),
-            intent: Intent::Automatic,
-            operations: Vec::new(),
-            attempts: 0,
-            retry_at: 0,
-            recovery: None,
-        };
+        let mut lifecycle = State::automatic(id);
         lifecycle.submit(PROVISIONER, &binding.key(), Action::Start, now)?;
         let first = &mut lifecycle.operations[0];
         first.deadline = first.deadline.min(deadline);

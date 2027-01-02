@@ -179,6 +179,20 @@ fn rejects_unknown_servers_commands_and_symlinked_files_before_docker() {
 }
 
 #[test]
+fn local_control_rejects_unknown_projects_before_loading_or_creating_state() {
+    let setup = Fixture::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_astro-router"))
+        .args(["compose-init", "unregistered"])
+        .env("ROUTER_COMPOSE_REGISTRY_FILE", setup.0.join("registry"))
+        .env("PATH", format!("{}:/usr/bin:/bin", setup.0.display()))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown Compose server"));
+    assert!(!setup.0.join("calls").exists());
+}
+
+#[test]
 fn rejects_ambiguous_registrations_and_project_contention() {
     let setup = Fixture::new();
     let registry = setup.0.join("registry");
