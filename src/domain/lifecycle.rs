@@ -115,6 +115,17 @@ pub fn valid_operation_id(id: &str) -> bool {
 }
 
 impl State {
+    pub fn automatic(id: &str) -> Self {
+        Self {
+            server_id: id.into(),
+            intent: Intent::Automatic,
+            operations: Vec::new(),
+            attempts: 0,
+            retry_at: 0,
+            recovery: None,
+        }
+    }
+
     pub fn valid_for(&self, id: &str) -> bool {
         if self.server_id != id
             || self.attempts > MAX_ATTEMPTS
@@ -178,6 +189,14 @@ impl State {
             .last()
             .map(|r| &r.operation)
             .filter(|op| op.state.active())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn active_deadline(&self) -> Option<i64> {
+        self.operations
+            .last()
+            .filter(|record| record.operation.state.active())
+            .map(|record| record.deadline)
     }
 
     pub fn permits_recovery(&self, now: i64) -> bool {
