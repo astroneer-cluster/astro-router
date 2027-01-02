@@ -84,6 +84,12 @@ Bound recovery attempts and back off on transient failures. To enter maintenance
 
 The [cluster lifecycle tests](https://github.com/astroneer-cluster/astroneeer-cluster/issues/4) verified world saving, PVC retention and restoration on one node. The [shared operation contract](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#single-controller-lifecycle) covers API delegation and deployment.
 
+### Controller upgrades and rollback
+
+For [#64](https://github.com/astroneer-cluster/astro-router/issues/64), keep the unversioned static `state.json` layout written by [v0.3.0](../tests/fixtures/lifecycle-v0.3.0.json) and [v0.4.0](../tests/fixtures/lifecycle-v0.4.0.json). On upgrade or restart, retain explicit stop and maintenance, active and completed operations, request associations, deadlines, attempts and backoff. Ordinary expiry and maintenance interruption continue to apply. Reject unknown fields in the lifecycle state, record, operation or request before saving or scaling. An unreadable record returns 503 for lifecycle submissions and lookups on that server.
+
+Before rollback, quiesce all writers and keep a private copy of every current lifecycle ConfigMap. Verify the registry and each current state against the target release's supported fields and policies. Older controllers can silently drop unknown fields. In particular, v0.3.0 cannot preserve protected recovery history. If the target cannot retain the current state, keep the compatible release until a supported migration is available. Never reseed the state or replace it with a previous copy. Resume a single compatible controller, replay the existing request keys and check the original operation IDs, intent and retry deadlines.
+
 ### Isolated controller failover
 
 The default deployment uses one controller. To exercise controller handover on **one isolated K3s node**, set `ROUTER_LEADER_ELECTION=true` alongside `ROUTER_LIFECYCLE_ENABLED=true` on both participants. Supply `ROUTER_POD_UID` from `metadata.uid` and `ROUTER_SINGLE_NODE_HOSTNAME` from the common test node's hostname label. Pin both controller Pods and the game StatefulSet templates to that node with `nodeSelector["kubernetes.io/hostname"]`. Require the `saved` claim template to use `local-path`. Run only election participants with lifecycle write access during this test.

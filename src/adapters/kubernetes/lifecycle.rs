@@ -136,11 +136,105 @@ impl Platform for Kubernetes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{
+        lifecycle::{Actual, Intent, Phase, Reject},
+        registry::Policy,
+    };
+
+    const STOPPED: &str = include_str!("../../../tests/fixtures/lifecycle-v0.3.0.json");
+    const MAINTENANCE: &str = include_str!("../../../tests/fixtures/lifecycle-v0.4.0.json");
+
+    fn configmap(encoded: &str) -> Value {
+        json!({"metadata":{"name":"astro-router-state-factory","namespace":"astro-router",
+            "resourceVersion":"17"},"data":{"state.json":encoded}})
+    }
+
+    #[test]
+    fn static_state_survives_upgrade_replay_and_restart_in_the_legacy_format() {
+        for fixture in [STOPPED, MAINTENANCE] {
+            let original: Value = serde_json::from_str(fixture).unwrap();
+            let mut state = load_state("factory", &configmap(fixture)).unwrap();
+            let stop = state.submit("owner", "stop", Action::Stop, 123).unwrap();
+            assert_eq!(
+                stop.operation_id,
+                original["operations"][0]["operation"]["operation_id"]
+            );
+            assert_eq!(stop.state, Phase::Succeeded);
+            assert!(state.lookup("operator", &stop.operation_id).is_none());
+            assert_eq!(serde_json::to_value(&state).unwrap(), original);
+
+            if state.intent == Intent::Stopped {
+                assert_eq!(state.target(Policy::AlwaysOn), Some(Action::Stop));
+                continue;
+            }
+            assert_eq!(state.intent, Intent::Maintenance);
+            assert_eq!(state.target(Policy::AlwaysOn), None);
+            assert!(matches!(
+                state.submit("owner", "new", Action::Start, 123),
+                Err(Reject::Conflict)
+            ));
+            let start = state
+                .submit("operator", "join", Action::Start, 123)
+                .unwrap();
+            assert_eq!(start.state, Phase::Running);
+            assert_eq!(state.active().unwrap().operation_id, start.operation_id);
+            assert_eq!(serde_json::to_value(&state).unwrap(), original);
+            state.interrupt(123);
+            let written = serde_json::to_string(&state).unwrap();
+            let mut restarted = load_state("factory", &configmap(&written)).unwrap();
+            let replay = restarted
+                .submit("owner", "start", Action::Start, 124)
+                .unwrap();
+            assert_eq!(replay.operation_id, start.operation_id);
+            assert_eq!(replay.state, Phase::Interrupted);
+            assert_eq!(restarted.intent, Intent::Maintenance);
+            assert!(restarted == state);
+        }
+    }
+
+    #[test]
+    fn an_upgraded_inflight_start_keeps_its_backoff_and_deadline() {
+        let mut data: Value = serde_json::from_str(MAINTENANCE).unwrap();
+        data["intent"] = json!("running");
+        let mut state = load_state("factory", &configmap(&data.to_string())).unwrap();
+        let start = state
+            .submit("operator", "join", Action::Start, 123)
+            .unwrap();
+        assert_eq!(state.advance(Action::Start, Actual::Stopped, 123), None);
+        assert_eq!(
+            state.advance(Action::Start, Actual::Stopped, 124),
+            Some(Action::Start)
+        );
+        let saved = serde_json::to_value(&state).unwrap();
+        assert_eq!(saved["attempts"], 2);
+        assert_eq!(saved["retry_at"], 128);
+        let mut restarted = load_state("factory", &configmap(&saved.to_string())).unwrap();
+        assert_eq!(restarted.advance(Action::Start, Actual::Ready, 1020), None);
+        let result = restarted.lookup("owner", &start.operation_id).unwrap();
+        assert_eq!(result.reason.as_deref(), Some("startup_timeout"));
+    }
+
+    #[test]
+    fn rejects_future_lifecycle_fields_instead_of_dropping_them_on_save() {
+        for path in [
+            "",
+            "/operations/1",
+            "/operations/1/operation",
+            "/operations/1/requests/0",
+        ] {
+            let mut data: Value = serde_json::from_str(MAINTENANCE).unwrap();
+            data.pointer_mut(path).unwrap()["future"] = json!(true);
+            let cm = configmap(&data.to_string());
+            assert!(
+                load_state("factory", &cm).is_err(),
+                "accepted a new field at {path}"
+            );
+        }
+    }
 
     #[test]
     fn validates_state_identity_and_requires_existing_state_and_resource_version() {
-        let mut cm = json!({"metadata":{"name":"astro-router-state-factory","namespace":"astro-router",
-            "resourceVersion":"17"},"data":{"state.json":r#"{"server_id":"factory","intent":"automatic","operations":[]}"#}});
+        let mut cm = configmap(r#"{"server_id":"factory","intent":"automatic","operations":[]}"#);
         assert!(load_state("factory", &cm).is_ok());
         assert!(load_state("other", &cm).is_err());
         cm["data"]["state.json"] =
