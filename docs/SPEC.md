@@ -195,6 +195,8 @@ The controller reads `GET https://{server_id}-checker.astro-servers.svc:8443/sta
 
 A startup candidate must match the expected server ID and the UID of its current Pod. Require an RFC 3339 `local.probe_started_at` strictly after the game container's current `state.running.startedAt` and at or before `local.checked_at`. Accept `local.sample_age_ms` up to 30000. Also require `local.state=ready`, `local.udp_bound=true`, `local.rcon_responded=true`, and a nonblank `world.name`. Missing or invalid observations, transport failures, and stale samples keep startup unconfirmed. Before committing the transition, the controller checks that the current Pod UID and game container start time still match those used for the request.
 
+For [#63](https://github.com/astroneer-cluster/astro-router/issues/63), include elapsed monotonic time during the final Kubernetes workload read in the sample age. If another request holds the server lock when the controller is ready to record success, discard that observation. Require a fresh check of the current game on a later tick, even when an idempotent replay left the ConfigMap version unchanged. Preserve the original operation, deadline and scale history.
+
 Run this check by hand with `astro-router check-readiness <server-id> <pod-uid> <game-started-at>`. The caller supplies values from the current Pod. The command exits successfully only when the returned observation qualifies. Configure it with `ROUTER_CHECKER_SERVER_CA_FILE`, `ROUTER_CHECKER_CLIENT_CERT_FILE`, and `ROUTER_CHECKER_CLIENT_KEY_FILE`. The controller uses the same check for status and reconciliation.
 
 ## UDP contract
