@@ -11,6 +11,8 @@
 | `check-readiness` | Checks one current game instance against its checker. |
 | `compose-runtime` | Reads, starts or stops one registered local Compose project. |
 | `compose-readiness` | Checks the current game and checker in one registered Linux Compose project. |
+| `compose-init` | Initializes durable operations for one registered project on a Linux Docker host. |
+| `compose-control` | Serves local lifecycle requests on a private Unix socket and resumes active Compose operations. |
 
 ## Control contract
 
@@ -152,7 +154,7 @@ Use Compose `start` to bring up both services and `stop` to shut them down with 
 
 After an independent game restart, a running checker can retain the previous network namespace with `network_mode: service:astroneer`. If the game serves UDP but the checker reports `udp_port_not_bound`, compare both network namespaces. When they differ, stop just the checker in that project and run `compose-runtime <server-id> start` to rejoin the running game's network. Verify the new sample through `run/checker.sock`.
 
-Check two isolated direct-publish projects with simulated game processes and real checkers, including both stopped, checker-only stop, replay and cross-project isolation. Exercise invalid registrations, mismatched runtime identities, Docker recovery and timeouts with fixtures. The [Compose lifecycle follow-up](https://github.com/astroneer-cluster/astro-router/issues/9) adds the permission-restricted Unix control socket, durable operation reconciliation and current-instance readiness through `run/checker.sock`.
+Check two isolated direct-publish projects with simulated game processes and real checkers, including both stopped, checker-only stop, replay and cross-project isolation. Exercise invalid registrations, mismatched runtime identities, Docker recovery and timeouts with fixtures. Verify the [local Compose HTTP socket](#local-compose-http-socket), [durable operation state](#durable-compose-operation-state) and [readiness](#compose-readiness) through `run/checker.sock`.
 
 ### Compose readiness
 
@@ -173,6 +175,19 @@ Follow [the integrated contract](https://github.com/astroneer-cluster/astroneeer
 Run one `astro-router compose-control` process. Require root-owned private state in `/var/lib/astro-router/compose` (0700) and `<server-id>.json` (0600), with trusted ancestors and no links. Acquire the controller lock before starting workers. Use one worker per registered project and the same directory lock as `compose-runtime`. Persist operation history, intent, attempt and retry time by writing and syncing a private temporary file, atomic replacement and directory sync. Missing or invalid state cannot trigger Docker commands.
 
 Only an active operation can change the containers. Fail expired work before issuing a command. Inspect the registered containers again before every decision, including after a controller replacement or uncertain command result. Write each attempt before invoking Compose and keep the project lock with the bounded child command. A failed inspection or a busy project leaves the retry budget intact. Start waits for Docker recovery, checks both services and requires current checker readiness. A running pair with a missing checker response or RCON failure stays pending. Stop waits for both services to stop and keeps stopped intent across controller replacement. Allow up to five mutation attempts with waits of 2, 4, 8, 16 and 32 seconds and absolute deadlines of 15 minutes for start and five minutes for stop. Verify missing or corrupted records, replacement after checkpoint, retry exhaustion, duplicate associations, stopped intent and isolation.
+
+### Local Compose HTTP socket
+
+Serve the [local control API](https://github.com/astroneer-cluster/astroneeer-cluster/blob/main/docs/SPEC.md#durable-compose-operations-and-local-control) only on `/run/astro-router/compose.sock`. Require root ownership and mode 0700 on the directory and 0600 on the socket. Take both writer and runtime directory locks first. Replace only a stale root socket with the expected permissions and remove only the bound inode on graceful shutdown. Check peer UID 0 on every accepted connection. Use one HTTP/1 request per connection with at most 64 concurrent connections and a 60-second deadline. Expose no TCP listener.
+
+- Submit an empty `POST /servers/{id}/start` or `POST /servers/{id}/stop` with exactly one `Idempotency-Key` containing 1–128 visible ASCII characters without spaces. Return 202 for new and active work and 200 for completed replays. Match keys by project, local root actor and action. Join concurrent matching requests. Refuse new keys after 512 associations per project. Keep active associations and retain completed ones for 24 hours.
+- Read `GET /servers/{id}/operations/{operation_id}` for the operation with HTTP 200. Use the [lifecycle operation JSON](#lifecycle-operations) on submission and lookup. Serialize updates per project and keep submissions and lookups available during Docker work. Save acceptance before replying.
+- Read `GET /servers/{id}/status` for the `compose-readiness` JSON, including negative observations, with HTTP 200. Reuse its registration checks, Docker project lock and Unix checker limits.
+- Require empty bodies and no query. Set `Cache-Control: no-store`. Return 400 for malformed requests, 404 for missing registrations or operations, 409 for new opposing operations or maintenance and 503 for unavailable state or capacity. A busy Docker project or an unavailable runtime also returns 503 on status.
+
+Verify root-only access, safe stale socket handling, replay, competing requests, replacement during an active command, recovery after a timeout and independent progress on a second project.
+
+After a failed directory sync, require a successful sync before confirming a visible operation by replay or lookup. Retry a busy status request later. A shutdown signal during inspection prevents a fresh mutation. Allow in-flight commands to finish under the existing deadline before starting a replacement controller.
 
 ## Checker readiness
 
@@ -419,10 +434,6 @@ Require an authenticated API caller with delegated actor `astro-provisioner`, pe
 Verify the registration, installed route, StatefulSet identity, retained `saved` template and any existing `saved-{id}-0` claim before scaling. The first scale may create the claim. Pin its UID once present. On restart revalidate before retrying, observing the original registration deadline. Require the bound claim mounted by the current game Pod, a matching fresh checker sample and continued installation. Add `pod_uid`, `game_started_at` and `pvc_uid` to ready server status so the API can confirm current readiness and installation together. Keep public Steam verification independent.
 
 The API stores the first operation ID in `status.startupOperationId`. Compare the recorded ID to the slot state whenever present. Keep the first operation even after the normal 24-hour expiry. Permit subsequent empty-body start and stop submissions from ordinary delegated actors only after the registration and first start have both succeeded. Continue to use the slot's persisted lifecycle, claim UID, registered workload and the route gate for every subsequent scale-up.
-
-## Open contracts
-
-- **Local Compose control ([#9](https://github.com/astroneer-cluster/astro-router/issues/9)).** Check whether `checked_at` in the checker's Unix `/status` guarantees when the collection of a sample began. If it does not, the checker has to offer compatible metadata, so that a sample from before a restart is not accepted.
 
 ## Source boundaries and verification
 

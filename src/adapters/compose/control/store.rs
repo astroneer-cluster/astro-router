@@ -53,7 +53,7 @@ pub(super) struct Store {
     base: PathBuf,
     owner: u32,
     // Blocking workers may outlive the task driving the service.
-    _writer: File,
+    writer: File,
 }
 
 impl Store {
@@ -64,7 +64,7 @@ impl Store {
         Ok(Self {
             base,
             owner: 0,
-            _writer: lock,
+            writer: lock,
         })
     }
 
@@ -81,8 +81,16 @@ impl Store {
                     lifecycle: State::automatic(&project.server_id),
                 },
             ),
-            _ => self.load(project).map(|_| ()),
+            _ => self.load(project).and_then(|_| self.sync_directory()),
         }
+    }
+
+    // A previous save may have completed rename but failed the final
+    // directory sync. A visible record alone does not confirm durability.
+    pub fn sync_directory(&self) -> Result<(), &'static str> {
+        self.writer
+            .sync_all()
+            .map_err(|_| "cannot sync Compose state directory")
     }
 
     pub fn load(&self, project: &Project) -> Result<Record, &'static str> {
@@ -118,7 +126,7 @@ impl Store {
             file.write_all(&serde_json::to_vec(record)?)?;
             file.sync_all()?;
             fs::rename(&temp, self.path(project))?;
-            File::open(&self.base)?.sync_all()
+            self.writer.sync_all()
         };
         if write().is_err() {
             let _ = fs::remove_file(temp);
@@ -129,7 +137,7 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::domain::lifecycle::{Action, Actual, Intent, Phase};
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -140,7 +148,7 @@ mod tests {
         let owner = fs::metadata(&base).unwrap().uid();
         (
             Store {
-                _writer: File::open(&base).unwrap(),
+                writer: File::open(&base).unwrap(),
                 base,
                 owner,
             },
@@ -149,6 +157,24 @@ mod tests {
                 directory: "/srv/factory".into(),
             },
         )
+    }
+
+    pub(in crate::adapters::compose::control) fn initialized() -> (PathBuf, super::super::Worker) {
+        let (store, project) = fixture();
+        store.initialize(&project).unwrap();
+        (
+            store.base.clone(),
+            super::super::Worker::new(project, std::sync::Arc::new(store), Default::default()),
+        )
+    }
+
+    pub(in crate::adapters::compose::control) fn failing_sync() -> (PathBuf, super::super::Worker) {
+        let (base, mut worker) = initialized();
+        // Linux rejects fsync on /dev/null. The checkpoint itself remains
+        // readable so this simulates a failed directory sync after rename.
+        std::sync::Arc::get_mut(&mut worker.store).unwrap().writer =
+            File::open("/dev/null").unwrap();
+        (base, worker)
     }
 
     #[test]
@@ -210,24 +236,19 @@ mod tests {
 
     #[tokio::test]
     async fn replacement_expires_overdue_work_before_touching_the_project() {
-        let (store, project) = fixture();
-        store.initialize(&project).unwrap();
-        let mut record = store.load(&project).unwrap();
+        let (base, worker) = initialized();
+        let mut record = worker.store.load(&worker.project).unwrap();
         let op = record
             .lifecycle
             .submit("root", "overdue", Action::Start, 100)
             .unwrap();
-        store.save(&project, &record).unwrap();
-        let worker = super::super::Worker {
-            project,
-            store: std::sync::Arc::new(store),
-        };
+        worker.store.save(&worker.project, &record).unwrap();
         assert_eq!(worker.reconcile().await, Err("expired operation"));
         let reloaded = worker.store.load(&worker.project).unwrap();
         let result = reloaded.lifecycle.lookup("root", &op.operation_id).unwrap();
         assert_eq!(result.state, Phase::Failed);
         assert_eq!(result.reason.as_deref(), Some("startup_timeout"));
         worker.reconcile().await.unwrap();
-        fs::remove_dir_all(&worker.store.base).unwrap();
+        fs::remove_dir_all(base).unwrap();
     }
 }

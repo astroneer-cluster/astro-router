@@ -1,6 +1,18 @@
-use std::{fs::File, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-use tokio::{runtime::Handle, task::JoinSet, time::sleep};
+use tokio::{
+    runtime::Handle,
+    signal::unix::{SignalKind, signal},
+    task::JoinSet,
+    time::sleep,
+};
 
 use super::{Project, Registry};
 use crate::{
@@ -8,6 +20,7 @@ use crate::{
     domain::lifecycle::{Action, Actual, Intent, State},
 };
 
+mod socket;
 mod store;
 use store::Store;
 
@@ -22,15 +35,36 @@ pub fn initialize(id: &str) -> Result<(), &'static str> {
 struct Worker {
     project: Project,
     store: Arc<Store>,
+    state_lock: Mutex<()>,
+    observation_lock: tokio::sync::Mutex<()>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl Worker {
-    fn registered_lock(&self) -> Result<File, &'static str> {
-        let registered = Registry::load()?.select(&self.project.server_id)?;
+    fn new(project: Project, store: Arc<Store>, stopping: Arc<AtomicBool>) -> Self {
+        Self {
+            project,
+            store,
+            stopping,
+            state_lock: Mutex::new(()),
+            observation_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    fn registered(&self, registry: Registry) -> Result<bool, &'static str> {
+        let Ok(registered) = registry.select(&self.project.server_id) else {
+            return Ok(false);
+        };
         if registered.directory.as_os_str() != self.project.directory.as_os_str() {
             return Err("Compose registration changed");
         }
-        self.project.lock()
+        Ok(true)
+    }
+
+    fn require_registration(&self) -> Result<(), &'static str> {
+        self.registered(Registry::load()?)?
+            .then_some(())
+            .ok_or("unknown Compose server")
     }
 
     async fn observe(&self, action: Action) -> Result<Actual, &'static str> {
@@ -49,11 +83,7 @@ impl Worker {
     }
 
     async fn reconcile(&self) -> Result<(), &'static str> {
-        let mut record = self.store.load(&self.project)?;
-        if record.lifecycle.intent == Intent::Maintenance && record.lifecycle.active().is_some() {
-            record.lifecycle.interrupt(now());
-            return self.store.save(&self.project, &record);
-        }
+        let record = self.store.load(&self.project)?;
         let Some(operation) = record.lifecycle.active() else {
             return Ok(());
         };
@@ -62,18 +92,40 @@ impl Worker {
             .lifecycle
             .active_deadline()
             .ok_or("missing operation deadline")?;
-        let lock = if deadline <= now() {
+        // Give a waiting worker priority over the next status probe. The
+        // project file lock still excludes other processes and orphaned commands.
+        let _observation = self.observation_lock.lock().await;
+        let lock = if record.lifecycle.intent == Intent::Maintenance {
+            Err("maintenance")
+        } else if deadline <= now() {
             Err("expired operation")
         } else {
-            self.registered_lock()
+            self.require_registration()
+                .and_then(|_| self.project.lock())
         };
         // An unknown observation advances the absolute deadline without
         // authorizing a mutation or spending an attempt.
         let observation = match &lock {
-            Ok(_) => self.observe(action).await,
+            Ok(_) => self.observe(action).await.and_then(|actual| {
+                self.require_registration()?;
+                Ok(actual)
+            }),
             Err(error) => Err(*error),
         };
+        // Reload under the same lock as submission. A new key can join
+        // while the worker is inspecting Docker or waiting for the checker.
+        let guard = self
+            .state_lock
+            .lock()
+            .map_err(|_| "Compose state lock failed")?;
+        if self.stopping.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut current = self.store.load(&self.project)?;
+        if current.lifecycle.intent == Intent::Maintenance {
+            current.lifecycle.interrupt(now());
+            return self.store.save(&self.project, &current);
+        }
         if current.lifecycle.active().map(|op| &op.operation_id) != Some(&operation.operation_id) {
             return Ok(());
         }
@@ -85,7 +137,10 @@ impl Worker {
         if current.lifecycle != previous {
             self.store.save(&self.project, &current)?;
         }
-        if let Some(target) = mutation {
+        drop(guard);
+        if let Some(target) = mutation
+            && !self.stopping.load(Ordering::Acquire)
+        {
             self.project
                 .transition(target, &lock?, deadline.saturating_sub(now()))?;
         }
@@ -115,14 +170,27 @@ impl Worker {
 
 pub async fn run() -> Result<(), &'static str> {
     let store = Arc::new(Store::lock(false)?);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let mut terminate = signal(SignalKind::terminate()).map_err(|_| "cannot handle termination")?;
+    let mut interrupt =
+        signal(SignalKind::interrupt()).map_err(|_| "cannot handle interruption")?;
+    let registry = Registry::load()?;
+    let endpoint = socket::Endpoint::bind()?;
+    let mut workers = HashMap::new();
     let mut tasks = JoinSet::new();
-    for project in Registry::load()?.projects {
-        let worker = Arc::new(Worker {
-            project,
-            store: store.clone(),
-        });
+    for project in registry.projects {
+        let worker = Arc::new(Worker::new(project, store.clone(), stopping.clone()));
+        workers.insert(worker.project.server_id.clone(), worker.clone());
         tasks.spawn(worker.run());
     }
-    let _ = tasks.join_next().await;
-    Err("Compose controller has no active workers")
+    let result = tokio::select! {
+        _ = terminate.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
+        result = endpoint.serve(workers) => result,
+        Some(_) = tasks.join_next() => Err("Compose worker exited"),
+    };
+    // A blocking worker can outlive its JoinSet. Keep the writer lock
+    // with it and avoid a fresh mutation after shutdown during inspection.
+    stopping.store(true, Ordering::Release);
+    result
 }
